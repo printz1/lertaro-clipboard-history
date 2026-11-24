@@ -9,3 +9,6 @@ obj/
 
 # publish staging
 release/staging/
+
+# local deploy log written by deploy-elevated.ps1
+_deploy-elevated.log

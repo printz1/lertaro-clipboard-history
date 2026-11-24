@@ -308,12 +308,69 @@ public sealed class ClipboardHistoryPlugin : IPlugin, IInstantResultProvider, IA
     {
         try
         {
+            if (string.IsNullOrEmpty(text))
+            {
+                return null;
+            }
+
             if (!TrySplitTrigger(query?.Trim() ?? string.Empty, out var filter) || string.IsNullOrEmpty(filter))
             {
                 return null;
             }
 
-            return FuzzyMatchService.GetHighlightMask(text, filter);
+            // 与面板同一套解析：空格分隔是 AND，关键词各自高亮。
+            // 以前把整个过滤串当一个模糊 needle 交给宿主，多关键词时（"cb 合同 2026"）
+            // 高亮会整排失效或错位，跟面板里的行为不一致。
+            var keywords = ClipboardSearchQuery.Parse(filter).Keywords;
+            if (keywords.Count == 0)
+            {
+                return null;
+            }
+
+            if (keywords.Count == 1)
+            {
+                return FuzzyMatchService.GetHighlightMask(text, keywords[0]);
+            }
+
+            var mask = new bool[text.Length];
+            var any = false;
+
+            foreach (var keyword in keywords)
+            {
+                var ranges = ClipboardHighlight.Ranges(text, [keyword]);
+                if (ranges.Count > 0)
+                {
+                    foreach (var (start, end) in ranges)
+                    {
+                        for (var i = start; i < end && i < mask.Length; i++)
+                        {
+                            mask[i] = true;
+                            any = true;
+                        }
+                    }
+
+                    continue;
+                }
+
+                // 精确没命中时再退回宿主的模糊掩码：宿主可能是按模糊匹配把这行留下的，
+                // 一个字符都不亮会让人以为结果错了。
+                var fuzzy = FuzzyMatchService.GetHighlightMask(text, keyword);
+                if (fuzzy is null || fuzzy.Length != text.Length)
+                {
+                    continue;
+                }
+
+                for (var i = 0; i < fuzzy.Length; i++)
+                {
+                    if (fuzzy[i])
+                    {
+                        mask[i] = true;
+                        any = true;
+                    }
+                }
+            }
+
+            return any ? mask : null;
         }
         catch
         {

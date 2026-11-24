@@ -474,6 +474,68 @@ else
     Console.WriteLine("        (no settings.json, skipped)");
 }
 
+// ---------------------------------------------------------------- 9. 高亮区间
+Console.WriteLine("[9] highlight ranges");
+
+var hlTokens = new List<string> { "abc" };
+var hl1 = ClipboardHighlight.Ranges("abc and abc again", hlTokens);
+Check("two occurrences -> two ranges", hl1.Count == 2);
+Check("first range at 0", hl1.Count == 2 && hl1[0] == (0, 3));
+Check("second range at 8", hl1.Count == 2 && hl1[1] == (8, 11));
+
+var hl2 = ClipboardHighlight.Ranges("ABCDEF", ["abc"]);
+Check("case-insensitive hit", hl2.Count == 1 && hl2[0] == (0, 3));
+
+var hl3 = ClipboardHighlight.Ranges("abcdef", ["bcd", "cde"]);
+Check("overlapping ranges merged", hl3.Count == 1 && hl3[0] == (1, 5));
+
+var hl4 = ClipboardHighlight.Ranges("abcdef", ["abc", "def"]);
+Check("touching ranges merged into one run", hl4.Count == 1 && hl4[0] == (0, 6));
+
+var hl5 = ClipboardHighlight.Ranges("aaaa", ["aa", "aa"]);
+Check("duplicate tokens merged", hl5.Count == 1 && hl5[0] == (0, 4));
+
+// 上限作用在"合并前的原始命中"上：200 个连续命中被截到 64 个，
+// 合并后是一整段 (0,64)，而不是 200 段把整行刷满。
+var hl6 = ClipboardHighlight.Ranges(new string('a', 200), ["a"]);
+Check("raw hit count capped at 64, then merged", hl6.Count == 1 && hl6[0] == (0, ClipboardHighlight.MaxRanges));
+
+Check("empty text -> no ranges", ClipboardHighlight.Ranges("", hlTokens).Count == 0);
+Check("empty tokens -> no ranges", ClipboardHighlight.Ranges("abc", []).Count == 0);
+Check("null text -> no ranges", ClipboardHighlight.Ranges(null, hlTokens).Count == 0);
+
+Check("HasHit true", ClipboardHighlight.HasHit("xxABCxx", hlTokens));
+Check("HasHit false", !ClipboardHighlight.HasHit("xxxxxxx", hlTokens));
+Check("HasHit empty tokens", !ClipboardHighlight.HasHit("abc", []));
+
+// 摘要：命中点远离行首时必须改用命中处附近的片段，两侧补省略号
+var deepText = new string('x', 1500) + "TAILNEEDLE" + new string('y', 200);
+var deepSnippet = ClipboardHighlight.Snippet(deepText, ["tailneedle"]);
+Check("snippet not null", deepSnippet is not null);
+Check("snippet starts with ellipsis", deepSnippet is not null && deepSnippet.StartsWith("…", StringComparison.Ordinal));
+Check("snippet ends with ellipsis", deepSnippet is not null && deepSnippet.EndsWith("…", StringComparison.Ordinal));
+Check("snippet contains the keyword", deepSnippet is not null && deepSnippet.Contains("TAILNEEDLE", StringComparison.OrdinalIgnoreCase));
+
+// 换行必须压成空格：行高恒定是列表的硬约束
+var multiline = "line1\nline2 NEEDLE line3\nline4";
+var mlSnippet = ClipboardHighlight.Snippet(multiline, ["needle"]);
+Check("snippet has no raw newline", mlSnippet is not null && !mlSnippet.Contains('\n'));
+
+Check("snippet null when no hit", ClipboardHighlight.Snippet("nothing here", ["zzz"]) is null);
+Check("snippet null on empty", ClipboardHighlight.Snippet("", ["zzz"]) is null);
+
+// 收藏一条历史里已存在的条目，不应改变历史顺序（v0.14.0 曾经把它挪到第 0 位）
+var order = new ClipboardStore(100, TimeSpan.FromDays(30));
+order.Add("first-added", "probe");
+order.Add("second-added", "probe");
+order.Add("third-added", "probe");
+var beforeOrder = order.Snapshot().Select(e => e.Preview).ToList();
+var promotedId = order.AddFavorite("first-added", "panel");
+var afterOrder = order.Snapshot().Select(e => e.Preview).ToList();
+Check("AddFavorite keeps index order", beforeOrder.SequenceEqual(afterOrder));
+Check("AddFavorite still marks favorite", order.Snapshot().First(e => e.Id == promotedId).IsFavorite);
+Check("AddFavorite promoted content intact", order.TryGetText(promotedId) == "first-added");
+
 // ---------------------------------------------------------------- 汇总
 Console.WriteLine();
 Console.WriteLine("RESULT: " + passes + " passed, " + failures + " failed");

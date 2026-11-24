@@ -58,6 +58,20 @@ internal static class ClipboardPanel
     /// <summary>当前检索关键词（供行内高亮用）。空 = 无高亮。</summary>
     private static IReadOnlyList<string> _highlightTokens = [];
 
+    /// <summary>
+    /// 匹配条数已顶到 <see cref="MaxRows"/>：底部提示要告诉用户"还能继续缩小范围"，
+    /// 否则搜常见词时会以为一共就这么多。
+    /// </summary>
+    private static bool _hasMore;
+
+    /// <summary>
+    /// 本次刷新还允许回取几次全文做远端摘要。UI 线程上的全文 IndexOf 有代价，
+    /// 长文本历史里若每行都探测，打字去抖后会有可感卡顿 —— 给个上限，超出的行保留原文预览。
+    /// </summary>
+    private static int _snippetBudget;
+
+    private const int SnippetBudgetPerRefresh = 40;
+
     private static System.Windows.Threading.DispatcherTimer? _refreshTimer;
     /// <summary>时间选择弹窗复用的主题画刷（与面板同一套采样值）。</summary>
     internal static Brush ThemeSurface => _themeSurface ?? SystemColors.WindowBrush;
@@ -441,18 +455,32 @@ internal static class ClipboardPanel
                     e.Handled = true;
                     break;
 
-                // 焦点在搜索框里也要能用方向键选，所以在这一层拦
+                // 焦点在搜索框里也要能用方向键选，所以在这一层拦。
+                // j/k **必须**跟 ↑↓ 一起受 _browsing 门控：PreviewKeyDown 置 Handled 后字符
+                // 就进不了 TextBox，不门控的话搜索框里根本打不出 j 和 k（"jdk"、"kafka" 搜不了）。
                 case Key.Down:
-                case Key.J when !ctrl:
                     _browsing = true;
                     MoveSelection(1);
+                    UpdateHint(store);
+                    e.Handled = true;
+                    break;
+
+                case Key.J when !ctrl && _browsing:
+                    MoveSelection(1);
+                    UpdateHint(store);
                     e.Handled = true;
                     break;
 
                 case Key.Up:
-                case Key.K when !ctrl:
                     _browsing = true;
                     MoveSelection(-1);
+                    UpdateHint(store);
+                    e.Handled = true;
+                    break;
+
+                case Key.K when !ctrl && _browsing:
+                    MoveSelection(-1);
+                    UpdateHint(store);
                     e.Handled = true;
                     break;
 
@@ -800,7 +828,14 @@ internal static class ClipboardPanel
 
         // 高亮关键词与检索用同一份解析结果，避免"搜到了却没高亮"
         _highlightTokens = ClipboardSearchQuery.Parse(filter).Keywords;
-        var matched = store.Search(filter.Length == 0 ? null : filter, MaxRows, IsMatch);
+
+        // 多取一条用来判断"是否还有更多"：命中数量不封顶时用户无从得知被截断
+        var matched = store.Search(filter.Length == 0 ? null : filter, MaxRows + 1, IsMatch);
+        _hasMore = matched.Count > MaxRows;
+        if (_hasMore)
+        {
+            matched = new List<ClipboardIndexEntry>(matched.Take(MaxRows));
+        }
 
         var favorites = new List<ClipboardIndexEntry>();
         var normal = new List<ClipboardIndexEntry>();
@@ -850,6 +885,11 @@ internal static class ClipboardPanel
 
         signature.Append('|').Append((int)_space).Append('|').Append(visible).Append('|').Append(store.FavoriteCount);
         signature.Append('|').Append(_timeFilterFrom?.Ticks ?? 0).Append('-').Append(_timeFilterTo?.Ticks ?? 0);
+
+        // 搜索词必须进签名：命中 id 列表不变而关键词变了（删一个词 / 常见词顶到 150 条上限）
+        // 时，签名相同就会跳过整树重建 —— 结果是行没有高亮，或者残留上一个关键词的高亮。
+        // 类型筛选同理：换 chip 后可见集合可能恰好一样，但空状态文案与行内容要跟着变。
+        signature.Append('|').Append(filter).Append('|').Append((int)_typeFilter);
         var sign = signature.ToString();
 
         if (sign == _lastSignature && _list.Items.Count > 0)
@@ -859,6 +899,7 @@ internal static class ClipboardPanel
         }
 
         _lastSignature = sign;
+        _snippetBudget = SnippetBudgetPerRefresh;
 
         _rebuilding = true;
         try
@@ -1144,20 +1185,30 @@ internal static class ClipboardPanel
         var shown = visible >= 0 ? visible : Rows.Count;
         var searching = !string.IsNullOrEmpty(_search?.Text);
 
+        // 浏览态的键位与打字态完全不同（空格=预览、←→=切空间、j/k=移动），
+        // 界面上必须有一处说出来，否则用户不知道为什么按键行为忽然变了。
+        var mode = _browsing ? "浏览中 · 空格预览 · ←→ 切空间 · jk/↑↓ 移动 · " : string.Empty;
+
         _hint.Text = _space switch
         {
             PanelSpace.Queue => ClipboardPasteQueue.Count == 0
                 ? "队列为空 · 在历史里选中条目按 Ctrl+Q 加入"
                 : "队列 " + ClipboardPasteQueue.Count + " 条 · "
                     + (ClipboardPasteQueue.Lifo ? "后入先出" : "先入先出")
+                    + (ClipboardPasteQueue.Count >= ClipboardPasteQueue.Capacity
+                        ? " · 已满（再加会挤掉最早的）"
+                        : string.Empty)
                     + " · Enter 取出下一条",
 
-            PanelSpace.Favorites => "收藏 " + store.FavoriteCount + " 条"
+            PanelSpace.Favorites => mode
+                + "收藏 " + store.FavoriteCount + " 条"
                 + (searching ? " · 匹配 " + shown : string.Empty)
                 + " · Enter 粘贴 · Ctrl+F 取消收藏",
 
-            _ => (_timeFilterLabel is null ? string.Empty : "已筛选 " + _timeFilterLabel + " · ")
+            _ => mode
+                + (_timeFilterLabel is null ? string.Empty : "已筛选 " + _timeFilterLabel + " · ")
                 + "显示 " + shown + " / 共 " + store.Count + " 条"
+                + (_hasMore && searching ? "（已达上限，继续输入可缩小范围）" : string.Empty)
                 + (store.FavoriteCount > 0 ? " · 收藏 " + store.FavoriteCount : string.Empty)
         };
     }
@@ -1666,9 +1717,18 @@ internal static class ClipboardPanel
             return block;
         }
 
-        if (ClipboardSearchQuery.FirstMatchIndex(text, _highlightTokens) < 0)
+        if (!ClipboardHighlight.HasHit(text, _highlightTokens))
         {
-            var snippet = BuildMatchSnippet(entry, store);
+            // 命中点在 200 字预览之外才值得回取全文；预算用完就保留原文预览，
+            // 否则长文本多的时候一次刷新要在 UI 线程上跑上百次全文 IndexOf。
+            if (_snippetBudget <= 0)
+            {
+                block.Text = text;
+                return block;
+            }
+
+            _snippetBudget--;
+            var snippet = ClipboardHighlight.Snippet(store.TryGetText(entry.Id), _highlightTokens);
             if (snippet is not null)
             {
                 text = snippet;
@@ -1679,44 +1739,9 @@ internal static class ClipboardPanel
         return block;
     }
 
-    /// <summary>取第一个命中点前后各一段作为摘要，两侧截断处补省略号。</summary>
-    private static string? BuildMatchSnippet(ClipboardIndexEntry entry, ClipboardStore store)
-    {
-        var full = store.TryGetText(entry.Id);
-        if (string.IsNullOrEmpty(full))
-        {
-            return null;
-        }
-
-        var at = ClipboardSearchQuery.FirstMatchIndex(full, _highlightTokens);
-        if (at < 0)
-        {
-            return null;
-        }
-
-        const int Lead = 24;
-        const int Tail = 66;
-        var start = Math.Max(0, at - Lead);
-        var end = Math.Min(full.Length, at + Tail);
-
-        // 换行会破坏"行高恒定两行"的约定，统一压成空格
-        var snippet = ClipboardIndexEntry.SanitizeLine(full[start..end]);
-
-        if (start > 0)
-        {
-            snippet = "…" + snippet;
-        }
-
-        if (end < full.Length)
-        {
-            snippet += "…";
-        }
-
-        return snippet;
-    }
-
     /// <summary>
-    /// 把命中片段做成 Run 并加底色。重叠/相邻的命中合并，避免相邻 Run 之间出现接缝。
+    /// 把命中片段做成 Run 并加底色。区间计算交给 <see cref="ClipboardHighlight.Ranges"/>
+    /// （已排序并合并重叠），这里只管 WPF 的 Run 拼装。
     /// 浅色主题用淡黄底，深色主题用暗琥珀底 + 亮字 —— 两种主题下都不刺眼。
     /// </summary>
     private static void AddHighlightedRuns(TextBlock block, string text, IReadOnlyList<string> tokens)
@@ -1726,35 +1751,12 @@ internal static class ClipboardPanel
             return;
         }
 
-        var ranges = new List<(int Start, int End)>();
-        foreach (var token in tokens)
-        {
-            if (string.IsNullOrEmpty(token))
-            {
-                continue;
-            }
-
-            var from = 0;
-            while (from < text.Length && ranges.Count < 64)
-            {
-                var at = text.IndexOf(token, from, StringComparison.OrdinalIgnoreCase);
-                if (at < 0)
-                {
-                    break;
-                }
-
-                ranges.Add((at, at + token.Length));
-                from = at + Math.Max(1, token.Length);
-            }
-        }
-
+        var ranges = ClipboardHighlight.Ranges(text, tokens);
         if (ranges.Count == 0)
         {
             block.Text = text;
             return;
         }
-
-        ranges.Sort((a, b) => a.Start.CompareTo(b.Start));
 
         var dark = IsDarkTheme();
         var background = new SolidColorBrush(dark

@@ -18,6 +18,7 @@
     <Compile Include="..\..\src\Lertaro.Plugins.ClipboardHistory\NativeMethods.cs" />
     <Compile Include="..\..\src\Lertaro.Plugins.ClipboardHistory\ClipboardIndexEntry.cs" />
     <Compile Include="..\..\src\Lertaro.Plugins.ClipboardHistory\ClipboardSearchQuery.cs" />
+    <Compile Include="..\..\src\Lertaro.Plugins.ClipboardHistory\ClipboardHighlight.cs" />
     <Compile Include="..\..\src\Lertaro.Plugins.ClipboardHistory\ClipboardPasteQueue.cs" />
     <Compile Include="..\..\src\Lertaro.Plugins.ClipboardHistory\ClipboardStore.cs" />
     <Compile Include="..\..\src\Lertaro.Plugins.ClipboardHistory\ClipboardReader.cs" />

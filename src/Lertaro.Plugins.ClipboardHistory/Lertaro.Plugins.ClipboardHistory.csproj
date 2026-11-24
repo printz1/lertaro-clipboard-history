@@ -9,9 +9,9 @@
     <AssemblyName>Lertaro.Plugins.ClipboardHistory</AssemblyName>
     <RootNamespace>Lertaro.Plugins.ClipboardHistory</RootNamespace>
 
-    <Version>0.14.0</Version>
-    <AssemblyVersion>0.14.0.0</AssemblyVersion>
-    <FileVersion>0.14.0.0</FileVersion>
+    <Version>0.14.1</Version>
+    <AssemblyVersion>0.14.1.0</AssemblyVersion>
+    <FileVersion>0.14.1.0</FileVersion>
     <Description>Lertaro 原生插件：剪贴板历史（多关键词搜索 / 收藏常驻 / 连续粘贴队列）</Description>
 
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
@@ -22,15 +22,19 @@
          本地调试用 Debug 配置，不受影响。 -->
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
 
+    <!-- 宿主安装位置。换机器/便携安装时用 -p:LertaroRoot=... 覆盖即可，
+         不必再改 HintPath（以前写死 C:\Program Files\Lertaro，换机直接编译失败）。 -->
+    <LertaroRoot Condition="'$(LertaroRoot)' == ''">$(ProgramFiles)\Lertaro</LertaroRoot>
+
     <!-- 开发指南「打包与分发 §2」：编译后自动把产物拷到宿主的 Plugins\<插件名>\，即改即测。
          Program Files 需要管理员权限；非提权编译时 Copy 失败但不影响构建（ContinueOnError）。
          需要临时跳过：dotnet build -p:LertaroSkipDeploy=true -->
-    <LertaroPluginsDir Condition="'$(LertaroPluginsDir)' == ''">$(ProgramFiles)\Lertaro\Plugins</LertaroPluginsDir>
+    <LertaroPluginsDir Condition="'$(LertaroPluginsDir)' == ''">$(LertaroRoot)\Plugins</LertaroPluginsDir>
   </PropertyGroup>
 
   <ItemGroup>
     <Reference Include="Lertaro.PluginSdk">
-      <HintPath>C:\Program Files\Lertaro\Lertaro.PluginSdk.dll</HintPath>
+      <HintPath>$(LertaroRoot)\Lertaro.PluginSdk.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>

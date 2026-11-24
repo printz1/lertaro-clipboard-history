@@ -541,13 +541,9 @@ internal sealed class ClipboardStore
                     _favoriteCount++;
                 }
 
-                var position = _index.IndexOf(existing);
-                if (position > 0)
-                {
-                    _index.RemoveAt(position);
-                    _index.Insert(0, existing);
-                }
-
+                // 刻意**不**把它挪到索引最前：Ctrl+F 收藏一条老记录不会改变历史顺序，
+                // Ctrl+N 也不该例外 —— 否则"收藏了一下去，它突然跳到最上面"会让人以为
+                // 历史被重排了。面板选中走 SelectEntryById，位置在哪都能定位到。
                 _version++;
                 _dirty = true;
                 return existing.Id;

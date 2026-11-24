@@ -60,7 +60,8 @@ internal sealed class ClipboardQueueItem
 /// </summary>
 internal static class ClipboardPasteQueue
 {
-    private const int Capacity = 100;
+    /// <summary>队列上限。满了丢最早的，不拒收新内容 —— 队列是临时工作区。</summary>
+    internal const int Capacity = 100;
 
     private static readonly object Gate = new();
     private static readonly List<ClipboardQueueItem> Items = [];

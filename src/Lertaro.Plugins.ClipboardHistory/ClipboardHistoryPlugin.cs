@@ -35,73 +35,11 @@ public sealed class ClipboardHistoryPlugin : IPlugin, IInstantResultProvider, IA
     /// <summary>供面板读取当前历史（面板是插件的一部分，同进程内直接取）。</summary>
     internal static ClipboardStore? Store => _store;
 
-    private static ClipboardReminderService? _reminders;
-
-    /// <summary>
-    /// 提醒调度（精准单次定时器，不做周期扫描）。
-    /// 首次访问时创建 —— 需要 WPF Dispatcher 才能弹浮窗，因此等到 Application.Current 就绪。
-    /// </summary>
-    internal static ClipboardReminderService? Reminders
-    {
-        get
-        {
-            if (_reminders is null && _store is not null)
-            {
-                // 优先宿主 UI 线程；hook 进程没有 Application.Current，
-                // 兜底到插件自管的 STA UI 线程（ClipboardUi），否则提醒永远不触发
-                var dispatcher = System.Windows.Application.Current?.Dispatcher
-                    ?? ClipboardUi.EnsureStarted();
-                if (dispatcher is null)
-                {
-                    return null;
-                }
-
-                _reminders = new ClipboardReminderService(_store, dispatcher);
-            }
-
-            return _reminders;
-        }
-    }
-
-    /// <summary>
-    /// 启动阶段把定时器对准最近到期时刻。宿主 UI 尚未就绪时（Application.Current 为空）
-    /// 隔 2 秒重试，最多 <paramref name="attempts"/> 次；成功或放弃后不再参与运行期。
-    /// </summary>
-    private static void ArmRemindersWithRetry(int attempts)
-    {
-        var left = attempts;
-        System.Threading.Timer? retry = null;
-
-        retry = new System.Threading.Timer(
-            _ =>
-            {
-                var reminders = Reminders;
-                if (reminders is not null)
-                {
-                    reminders.Arm();
-                    ClipboardListener.Log(
-                        "reminders armed (next=" + (_store?.NextDeadline()?.ToString("MM-dd HH:mm:ss") ?? "none") + ")",
-                        LogLevel.Debug);
-                    retry?.Dispose(); // 就绪即停：运行期不再有任何周期性任务
-                    return;
-                }
-
-                if (--left <= 0)
-                {
-                    ClipboardListener.Log("reminders not armed: dispatcher unavailable", LogLevel.Warn);
-                    retry?.Dispose();
-                }
-            },
-            null,
-            TimeSpan.FromSeconds(2),
-            TimeSpan.FromSeconds(2));
-    }
-
     public string Name => Localized("ClipboardHistoryPlugin_Name", "剪贴板历史");
 
     public string Description => Localized(
         "ClipboardHistoryPlugin_Description",
-        "记录复制过的文本、图片与文件，输入 cb 或 clip 调用；文本持久化为 JSON，图片以 PNG 存于数据目录。");
+        "记录复制过的文本、图片与文件，输入 cb 或 clip 调用；支持多关键词组合搜索、收藏常驻与连续粘贴队列。");
 
     public string WebsiteUrl => string.Empty;
 
@@ -154,7 +92,7 @@ public sealed class ClipboardHistoryPlugin : IPlugin, IInstantResultProvider, IA
 
             var historyPath = Path.Combine(ClipboardSettings.SettingsDirectory, "history.json");
 
-            // 收藏/待办独立存储：不受保留策略与"重启保留历史"开关影响，永远都在
+            // 收藏独立存储：不受保留策略与"重启保留历史"开关影响，永远都在
             var marksPath = Path.Combine(ClipboardSettings.SettingsDirectory, "marks.json");
 
             // 历史持久化（P2）：启动时从快照恢复文本全文与图片引用；
@@ -203,7 +141,7 @@ public sealed class ClipboardHistoryPlugin : IPlugin, IInstantResultProvider, IA
                                     return;
                                 }
 
-                                // 标记数据始终落盘（收藏/待办独立于历史保留设置）
+                                // 收藏数据始终落盘（不受历史保留设置影响）
                                 store.Persist(persistHistory ? historyPath : null, marksPath);
                             }
                         }
@@ -216,13 +154,6 @@ public sealed class ClipboardHistoryPlugin : IPlugin, IInstantResultProvider, IA
                     PersistIntervalMs,
                     PersistIntervalMs);
             }
-
-            // 通知记录（浮窗消失后仍可回看）
-            ClipboardNotificationLog.Load();
-
-            // 提醒调度启动：等宿主 UI 就绪后对准最近一次到期时刻（有就立即触发，完成"睡过头"补偿）。
-            // 只在启动阶段重试几次，正常运行期间没有任何周期扫描。
-            ArmRemindersWithRetry(5);
 
             try
             {

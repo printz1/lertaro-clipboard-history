@@ -1,15 +1,15 @@
 {
   "ClipboardHistoryPlugin_Name": "Clipboard History",
-  "ClipboardHistoryPlugin_Description": "Keeps the text, images and files you copy. Type cb or clip to search them; text is persisted as JSON and images as PNG in the plugin data folder.",
+  "ClipboardHistoryPlugin_Description": "Keeps the text, images and files you copy. Type cb or clip to search them; supports multi-keyword search, permanent favorites and a sequential paste queue.",
   "ClipboardHistory_Config_Group_General": "General",
   "ClipboardHistory_Config_Hotkey_Label": "Global hotkey to open clipboard history",
   "ClipboardHistory_Config_Hotkey_Desc": "Type the combination as text, e.g. Win+V, Ctrl+Shift+V, Ctrl+`. The plugin registers it itself, so Win combinations the host rejects still work. Note: if Windows clipboard history is enabled, Win+V is taken by the system. Applying takes effect immediately, no restart needed.",
   "ClipboardHistory_Config_Keywords_Label": "Trigger keywords",
   "ClipboardHistory_Config_Keywords_Desc": "Type one of these (optionally followed by a filter) to list clipboard history, e.g. \"cb token\". One per line.",
   "ClipboardHistory_Config_MaxEntries_Label": "Maximum retained entries",
-  "ClipboardHistory_Config_MaxEntries_Desc": "Oldest entries are evicted first (pinned entries last). Default 5000, about 6 MB of memory. Restart the host after changing.",
+  "ClipboardHistory_Config_MaxEntries_Desc": "Oldest entries are evicted first (favorites are never evicted). Default 5000, about 6 MB of memory. Restart the host after changing.",
   "ClipboardHistory_Config_RetentionDays_Label": "Retention days",
-  "ClipboardHistory_Config_RetentionDays_Desc": "Unpinned entries older than this are evicted. Use 0 to disable time-based eviction. Restart the host after changing.",
+  "ClipboardHistory_Config_RetentionDays_Desc": "Non-favorite entries older than this are evicted. Use 0 to disable time-based eviction. Restart the host after changing.",
   "ClipboardHistory_Config_Pause_Label": "Pause capture",
   "ClipboardHistory_Config_Pause_Desc": "Stop capturing new clipboard content (existing history stays searchable). Useful while handling sensitive data.",
   "ClipboardHistory_Config_ShowSource_Label": "Show source process",
@@ -21,13 +21,5 @@
   "ClipboardHistory_Config_PersistHistory_Label": "Keep history across restarts",
   "ClipboardHistory_Config_PersistHistory_Desc": "Save history (including full text and images) to history.json in the plugin data folder and restore it on startup. Note: text is stored as plain JSON on local disk; use \"Pause capture\" for sensitive content. Turn off to clear history on restart.",
   "ClipboardHistory_Config_HoverPreview_Label": "Hover preview",
-  "ClipboardHistory_Config_HoverPreview_Desc": "Hovering an entry for about half a second opens a flyout with scrollable full text (selectable, Ctrl+C to copy) or a large image preview. Short entries already fully visible in the list do not pop up. Turn off to disable flyouts.",
-  "ClipboardHistory_Config_ReminderSound_Label": "Reminder sound",
-  "ClipboardHistory_Config_ReminderSound_Desc": "Play the system notification sound when a to-do reminder or pin expiry fires (follows system volume and mute state).",
-  "ClipboardHistory_Config_SortTodosByDue_Label": "Sort to-dos by urgency",
-  "ClipboardHistory_Config_SortTodosByDue_Desc": "Inside the to-do filter view, sort by due time: the closest reminder rises to the top and overdue items sit at the very top. Turn off to sort by creation time. The default timeline is unaffected.",
-  "ClipboardHistory_Config_TodoAutoPin_Label": "Auto-pin new to-dos",
-  "ClipboardHistory_Config_TodoAutoPin_Desc": "Automatically float a to-do into the Pinned group when you mark it. Off by default - marks only add attributes and should not move entries; turn on for the old behaviour.",
-  "ClipboardHistory_Config_WhenQuickOptions_Label": "Quick time options",
-  "ClipboardHistory_Config_WhenQuickOptions_Desc": "Shortcuts shown in the pin/reminder picker, one per line, resolved at click time. Supported: 5 minutes later, 1 hour later, 3 days later, today 18:00, tomorrow 9:00, 9-17 14:30. The calendar and hour/minute pickers are always available - these are just conveniences."
+  "ClipboardHistory_Config_HoverPreview_Desc": "Hovering an entry for about half a second opens a flyout with scrollable full text (selectable, Ctrl+C to copy) or a large image preview. Short entries already fully visible in the list do not pop up. Turn off to disable flyouts (hold Ctrl+Space quick look still works)."
 }

@@ -1,6 +1,6 @@
 # Build a release zip for the Clipboard History plugin: release\ClipboardHistory-<version>.zip
 # Layout mirrors the existing zips:
-#   Lertaro.Plugins.ClipboardHistory\Lertaro.Plugins.ClipboardHistory.dll (+ .pdb)
+#   Lertaro.Plugins.ClipboardHistory\Lertaro.Plugins.ClipboardHistory.dll
 #   install.ps1
 #   README.md
 #

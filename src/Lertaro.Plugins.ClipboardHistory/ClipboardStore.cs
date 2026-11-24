@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Lertaro.PluginSdk;
 
 namespace Lertaro.Plugins.ClipboardHistory;
@@ -11,7 +12,7 @@ namespace Lertaro.Plugins.ClipboardHistory;
 ///      图片是缓存目录里的 PNG 文件，字典只存路径；
 ///   3. 检索层：新→旧的顺序扫描 + 廉价子串预筛，命中够了就停，不做全量模糊匹配。
 ///
-/// 三重上限，任何一维超标都会从最旧的开始淘汰（已固定的条目豁免）：
+/// 三重上限，任何一维超标都会从最旧的开始淘汰（已收藏的条目豁免）：
 ///   条数上限、单条时效、负载总预算。
 ///   注意：预算单位是"字符"，图片按字节计入（1 字节 = 1 字符），文本实际占用的
 ///   UTF-16 内存约是字符数的 2 倍 —— 混算偏保守，只会提前淘汰，不会超用。
@@ -36,7 +37,7 @@ internal sealed class ClipboardStore
 
     private long _nextId = 1;
     private long _payloadChars;
-    private int _pinnedCount;
+    private int _favoriteCount;
     private int _version;
     private bool _dirty;
     private ClipboardIndexEntry[] _cachedSnapshot = [];
@@ -294,14 +295,14 @@ internal sealed class ClipboardStore
     }
 
     /// <summary>
-    /// 两级检索：
-    ///   一级 = 在索引的 SearchText 上做子串过滤（零分配扫描，命中 limit 条立即返回）；
-    ///   二级 = 只有一级没凑够才做模糊匹配，且只扫最近 fuzzyScanLimit 条，成本有上界。
-    /// 由于索引是"新→旧"，一级取到的就是最新的一批命中项。
+    /// 检索。语义：多个空格分隔的关键词取 AND（"合同 2026" = 同时含这两段），
+    /// "from:应用名" 走来源匹配。解析规则见 <see cref="ClipboardSearchQuery"/>。
     ///
-    /// 来源筛选：过滤词里带 <c>from:应用名</c> 记号的 token（可多个、大小写不敏感）
-    /// 会按 SourceProcess 匹配，如 "from:weixin" = 只看在微信里复制的；
-    /// "from:weixin token" = 微信里复制的且内容含 token。其余 token 继续走内容检索。
+    /// 两级：
+    ///   一级 = 在索引的 SearchText（前 600 字符）上判断关键词是否全中，命中 limit 条立即返回；
+    ///   二级 = 一级没找全、且条目正文长于索引窗口时回落到全文再判断一次 ——
+    ///          长文本后半段也能搜到，但探测次数有上限（FullProbeLimit），不会退化成全表全文扫描。
+    /// 索引是"新→旧"，所以结果天然是最新的在前。
     /// </summary>
     internal IReadOnlyList<ClipboardIndexEntry> Search(
         string? filter,
@@ -320,37 +321,12 @@ internal sealed class ClipboardStore
             return [];
         }
 
-        // 解析 from: 记号（大小写不敏感、全角冒号兼容、可多个 = AND、可带空格）
-        List<string>? sourceTerms = null;
-        List<string>? contentParts = null;
-        if (!string.IsNullOrEmpty(filter))
+        var query = ClipboardSearchQuery.Parse(filter);
+        if (query.IsEmpty)
         {
-            foreach (var rawToken in filter.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var token = rawToken.Trim().Replace('：', ':');
-                if (token.Length > 5 && token.StartsWith("from:", StringComparison.OrdinalIgnoreCase))
-                {
-                    var term = token[5..].Trim();
-                    if (term.Length > 0)
-                    {
-                        (sourceTerms ??= []).Add(term);
-                    }
-
-                    continue;
-                }
-
-                (contentParts ??= []).Add(token);
-            }
-        }
-
-        var contentFilter = contentParts is null ? string.Empty : string.Join(' ', contentParts);
-        var hasSourceTerms = sourceTerms is not null;
-
-        if (contentFilter.Length == 0 && !hasSourceTerms)
-        {
-            var count = Math.Min(limit, snapshot.Count);
-            var head = new List<ClipboardIndexEntry>(count);
-            for (var i = 0; i < count; i++)
+            var headCount = Math.Min(limit, snapshot.Count);
+            var head = new List<ClipboardIndexEntry>(headCount);
+            for (var i = 0; i < headCount; i++)
             {
                 head.Add(snapshot[i]);
             }
@@ -358,77 +334,63 @@ internal sealed class ClipboardStore
             return head;
         }
 
-        bool MatchesSource(ClipboardIndexEntry entry)
-        {
-            if (!hasSourceTerms)
-            {
-                return true;
-            }
-
-            if (string.IsNullOrEmpty(entry.SourceProcess))
-            {
-                return false;
-            }
-
-            foreach (var term in sourceTerms!)
-            {
-                if (!entry.SourceProcess.Contains(term, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
         var results = new List<ClipboardIndexEntry>(Math.Min(limit, 16));
-
-        if (contentFilter.Length == 0)
-        {
-            // 纯来源筛选：from:weixin
-            foreach (var entry in snapshot)
-            {
-                if (!MatchesSource(entry))
-                {
-                    continue;
-                }
-
-                results.Add(entry);
-                if (results.Count >= limit)
-                {
-                    break;
-                }
-            }
-
-            return results;
-        }
-
-        var needle = contentFilter.ToLowerInvariant();
+        var fullProbes = 0;
+        const int FullProbeLimit = 600;
 
         foreach (var entry in snapshot)
         {
-            if (!MatchesSource(entry))
+            if (!MatchesSource(entry, query.SourceTerms))
             {
                 continue;
             }
 
-            if (entry.SearchText.Contains(needle, StringComparison.Ordinal))
+            if (query.Keywords.Count == 0)
             {
                 results.Add(entry);
                 if (results.Count >= limit)
                 {
                     return results;
                 }
+
+                continue;
+            }
+
+            var hit = ClipboardSearchQuery.MatchesAll(entry.SearchText, query.Keywords);
+
+            // 索引窗口外的内容：文本/文件条目有全文可查，图片没有；探测次数受限
+            var needsFullProbe = entry.Kind == ClipboardEntryKind.File
+                || entry.Length > ClipboardIndexEntry.SearchTextLength;
+            if (!hit && needsFullProbe && fullProbes < FullProbeLimit)
+            {
+                fullProbes++;
+                var full = TryGetTextLocked(entry.Id);
+                if (full is not null)
+                {
+                    hit = ClipboardSearchQuery.MatchesAll(full, query.Keywords);
+                }
+            }
+
+            if (!hit)
+            {
+                continue;
+            }
+
+            results.Add(entry);
+            if (results.Count >= limit)
+            {
+                return results;
             }
         }
 
-        if (fuzzyMatcher is null || results.Count >= limit)
+        // 模糊兜底只在"单个关键词"时启用：多关键词做模糊会放大噪音 ——
+        // 用户既然写了多个词，期望的是精确收窄，不是猜。
+        if (fuzzyMatcher is null || results.Count >= limit || query.Keywords.Count != 1)
         {
             return results;
         }
 
-        // 模糊只在最近的一批里找，避免条目上万时每次击键都全量打分。
-        // 去重用 HashSet：之前用 results.Contains，最坏 O(limit²) 次比较。
+        var needle = query.Keywords[0];
         var seen = new HashSet<ClipboardIndexEntry>(results);
         var scanned = 0;
         foreach (var entry in snapshot)
@@ -438,12 +400,14 @@ internal sealed class ClipboardStore
                 break;
             }
 
-            if (!MatchesSource(entry) || !seen.Add(entry))
+            if (!MatchesSource(entry, query.SourceTerms)
+                || entry.Kind != ClipboardEntryKind.Text
+                || !seen.Add(entry))
             {
                 continue;
             }
 
-            if (fuzzyMatcher(contentFilter, entry.SearchText))
+            if (fuzzyMatcher(needle, entry.SearchText))
             {
                 results.Add(entry);
                 if (results.Count >= limit)
@@ -456,6 +420,40 @@ internal sealed class ClipboardStore
         return results;
     }
 
+    /// <summary>来源条件匹配：全部满足才算命中（AND）。</summary>
+    private static bool MatchesSource(ClipboardIndexEntry entry, IReadOnlyList<string> sourceTerms)
+    {
+        if (sourceTerms.Count == 0)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrEmpty(entry.SourceProcess))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < sourceTerms.Count; i++)
+        {
+            if (!entry.SourceProcess!.Contains(sourceTerms[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>取全文（加锁版）：检索期间读负载必须拿锁，捕获线程正在写 _payloads。</summary>
+    private string? TryGetTextLocked(long id)
+    {
+        lock (_gate)
+        {
+            return _payloads.TryGetValue(id, out var text) ? text : null;
+        }
+    }
+
+    /// <summary>清空全部历史与收藏（面板不直接暴露，供宿主/调试用）。</summary>
     internal void Clear()
     {
         lock (_gate)
@@ -464,7 +462,7 @@ internal sealed class ClipboardStore
             _byHash.Clear();
             _payloads.Clear();
             _payloadChars = 0;
-            _pinnedCount = 0;
+            _favoriteCount = 0;
             _pendingImageDeletes.AddRange(_imagePayloads.Values);
             _imagePayloads.Clear();
             _version++;
@@ -496,28 +494,9 @@ internal sealed class ClipboardStore
         return removed;
     }
 
-    /// <summary>切换固定状态（面板里的 Ctrl+P）。固定的条目在时效淘汰时豁免。</summary>
-    internal bool TogglePin(long id)
-    {
-        lock (_gate)
-        {
-            var entry = _index.Find(e => e.Id == id);
-            if (entry is null)
-            {
-                return false;
-            }
-
-            entry.IsPinned = !entry.IsPinned;
-            _pinnedCount += entry.IsPinned ? 1 : -1;
-            _version++;
-            _dirty = true;
-            return entry.IsPinned;
-        }
-    }
-
     /// <summary>
-    /// 切换收藏。收藏条目永不淘汰（Trim 跳过）、随快照永久持久化，
-    /// 面板里单独成组置顶展示；与置顶（仅排序）语义分离。
+    /// 切换收藏。收藏是唯一的标记：条目永不淘汰（Trim 跳过）、随快照永久持久化，
+    /// 面板里单独成组并可在"收藏"空间集中查看。
     /// </summary>
     internal bool ToggleFavorite(long id)
     {
@@ -530,6 +509,7 @@ internal sealed class ClipboardStore
             }
 
             entry.IsFavorite = !entry.IsFavorite;
+            _favoriteCount += entry.IsFavorite ? 1 : -1;
             var released = DropIfOrphaned(entry);
             _version++;
             _dirty = true;
@@ -538,77 +518,67 @@ internal sealed class ClipboardStore
     }
 
     /// <summary>
-    /// 切换待办。**标记不改变位置**：默认不自动置顶（设置 TodoAutoPin 打开时才置顶）；
-    /// 取消待办时若该条已无任何标记且只存在于标记存储里，则从列表移除。
+    /// 新建一条只存在于收藏存储的条目（面板里的 Ctrl+N）。
+    /// 内容重复时不新建，直接把已有条目转为收藏并返回它的 id。
     /// </summary>
-    internal bool ToggleTodo(long id)
+    internal long AddFavorite(string text, string? sourceProcess)
     {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return 0;
+        }
+
+        var hash = ClipboardIndexEntry.HashOf(text);
+        long id;
+
         lock (_gate)
         {
-            var entry = _index.Find(e => e.Id == id);
-            if (entry is null)
+            if (_byHash.TryGetValue(hash, out var existing))
             {
-                return false;
-            }
-
-            entry.IsTodo = !entry.IsTodo;
-            if (entry.IsTodo)
-            {
-                entry.IsTodoArchived = false;
-                entry.ArchivedAt = null;
-
-                if (ClipboardSettings.Current.TodoAutoPin)
+                if (!existing.IsFavorite)
                 {
-                    SetPinnedCore(entry, true, null);
+                    existing.IsFavorite = true;
+                    _favoriteCount++;
                 }
-            }
-            else
-            {
-                entry.RemindAt = null;
-                entry.IsTodoArchived = false;
-                entry.ArchivedAt = null;
+
+                var position = _index.IndexOf(existing);
+                if (position > 0)
+                {
+                    _index.RemoveAt(position);
+                    _index.Insert(0, existing);
+                }
+
+                _version++;
+                _dirty = true;
+                return existing.Id;
             }
 
-            var released = DropIfOrphaned(entry);
+            var entry = new ClipboardIndexEntry(_nextId++, text, sourceProcess, DateTime.Now)
+            {
+                IsFavorite = true,
+                MarksOnly = true
+            };
+
+            _index.Insert(0, entry);
+            _byHash[hash] = entry;
+            _payloads[entry.Id] = text;
+            _payloadChars += text.Length;
+            _favoriteCount++;
             _version++;
             _dirty = true;
-            return !released && entry.IsTodo;
+            id = entry.Id;
         }
-    }
 
-    /// <summary>归档 / 取消归档待办。归档 ≠ 删除：内容与记录都保留，只是从进行中收起。</summary>
-    internal bool ToggleTodoArchive(long id)
-    {
-        lock (_gate)
-        {
-            var entry = _index.Find(e => e.Id == id);
-            if (entry is null || !entry.IsTodo)
-            {
-                return false;
-            }
-
-            entry.IsTodoArchived = !entry.IsTodoArchived;
-            entry.ArchivedAt = entry.IsTodoArchived ? DateTime.Now : null;
-            if (entry.IsTodoArchived)
-            {
-                // 归档即完成：提醒与置顶一并撤销，避免归档项继续提醒
-                entry.RemindAt = null;
-                SetPinnedCore(entry, false, null);
-            }
-
-            _version++;
-            _dirty = true;
-            return entry.IsTodoArchived;
-        }
+        return id;
     }
 
     /// <summary>
-    /// 取消标记后，若该条已无任何标记、且内容只存在于标记存储（不在历史里），
-    /// 就从列表移除 —— 它的内容本就只因为"被标记"才被保留。返回是否已移除。
+    /// 取消收藏后，若该条已无标记、且内容只存在于收藏存储（不在历史里），
+    /// 就从列表移除 —— 它的内容本就只因为"被收藏"才被保留。返回是否已移除。
     /// </summary>
     private bool DropIfOrphaned(ClipboardIndexEntry entry)
     {
-        if (entry.IsFavorite || entry.IsTodo || !entry.MarksOnly)
+        if (entry.IsFavorite || !entry.MarksOnly)
         {
             return false;
         }
@@ -624,151 +594,17 @@ internal sealed class ClipboardStore
         return true;
     }
 
-    /// <summary>设置置顶及其到期时间（null = 无期限）。</summary>
-    internal void SetPin(long id, DateTime? until)
-    {
-        lock (_gate)
-        {
-            var entry = _index.Find(e => e.Id == id);
-            if (entry is null)
-            {
-                return;
-            }
-
-            SetPinnedCore(entry, true, until);
-            _version++;
-            _dirty = true;
-        }
-    }
-
-    /// <summary>取消置顶（不动收藏/待办标记 —— 标记与位置解耦）。</summary>
-    internal void ClearPin(long id)
-    {
-        lock (_gate)
-        {
-            var entry = _index.Find(e => e.Id == id);
-            if (entry is null)
-            {
-                return;
-            }
-
-            SetPinnedCore(entry, false, null);
-            _version++;
-            _dirty = true;
-        }
-    }
-
-    /// <summary>设置提醒时间（单次）。设提醒即视为待办并置顶。</summary>
-    internal void SetReminder(long id, DateTime? at)
-    {
-        lock (_gate)
-        {
-            var entry = _index.Find(e => e.Id == id);
-            if (entry is null)
-            {
-                return;
-            }
-
-            entry.RemindAt = at;
-            if (at is not null)
-            {
-                // 设提醒即视为待办（标记），但不改变位置 —— 除非用户开了"待办自动置顶"
-                entry.IsTodo = true;
-                entry.IsTodoArchived = false;
-                entry.ArchivedAt = null;
-                if (ClipboardSettings.Current.TodoAutoPin)
-                {
-                    SetPinnedCore(entry, true, null);
-                }
-            }
-
-            _version++;
-            _dirty = true;
-        }
-    }
-
-    private void SetPinnedCore(ClipboardIndexEntry entry, bool pinned, DateTime? until)
-    {
-        if (entry.IsPinned != pinned)
-        {
-            entry.IsPinned = pinned;
-            _pinnedCount += pinned ? 1 : -1;
-        }
-
-        entry.PinnedUntil = pinned ? until : null;
-    }
-
-    /// <summary>最近的待触发时刻（提醒 / 置顶到期），供"精准单次定时器"对准；无待办项返回 null。</summary>
-    internal DateTime? NextDeadline()
-    {
-        lock (_gate)
-        {
-            DateTime? next = null;
-            foreach (var entry in _index)
-            {
-                if (entry.RemindAt is { } remind && (next is null || remind < next))
-                {
-                    next = remind;
-                }
-
-                if (entry.PinnedUntil is { } until && (next is null || until < next))
-                {
-                    next = until;
-                }
-            }
-
-            return next;
-        }
-    }
-
     /// <summary>
-    /// 收集并消费所有到期项（提醒触发一次后清空，置顶到期后取消置顶）。
-    /// 返回 true 表示有状态变化（调用方需要刷新界面/重新对准定时器）。
+    /// 当前收藏条数，用于底部状态显示与刷新签名。
+    /// 计数器增量维护：面板每次刷新都会读它，直接扫全表等于每次击键都在锁内遍历一遍。
     /// </summary>
-    internal bool CollectDue(DateTime now, List<ClipboardDueEvent> sink)
-    {
-        lock (_gate)
-        {
-            var changed = false;
-            foreach (var entry in _index)
-            {
-                if (entry.RemindAt is { } remind && remind <= now)
-                {
-                    entry.RemindAt = null;
-                    sink.Add(new ClipboardDueEvent(ClipboardDueKind.Remind, entry.Id, entry.Preview, entry.Kind));
-                    changed = true;
-                }
-
-                if (entry.PinnedUntil is { } until && until <= now)
-                {
-                    SetPinnedCore(entry, false, null);
-                    sink.Add(new ClipboardDueEvent(ClipboardDueKind.PinExpired, entry.Id, entry.Preview, entry.Kind));
-                    changed = true;
-                }
-            }
-
-            if (changed)
-            {
-                _version++;
-                _dirty = true;
-            }
-
-            return changed;
-        }
-    }
-
-    /// <summary>
-    /// 当前固定条数，用于底部状态显示与刷新签名。
-    /// 计数器增量维护：面板每次刷新都会读它，之前用 <c>_index.Count(e =&gt; e.IsPinned)</c>
-    /// 等于每次击键都在锁内全表扫一遍。
-    /// </summary>
-    internal int PinnedCount
+    internal int FavoriteCount
     {
         get
         {
             lock (_gate)
             {
-                return _pinnedCount;
+                return _favoriteCount;
             }
         }
     }
@@ -785,13 +621,11 @@ internal sealed class ClipboardStore
             var overCapacity = _index.Count > _capacity;
             var overBudget = _payloadChars > _payloadCharBudget;
 
-            // 收藏与待办永不淘汰：从尾部往前找第一个可淘汰项。
-            // 置顶只影响排序，不再豁免过期/容量 —— 那是收藏/待办的语义。
+            // 收藏永不淘汰：从尾部往前找第一个可淘汰项。
             var victimIndex = -1;
             for (var i = _index.Count - 1; i >= 0; i--)
             {
-                var candidate = _index[i];
-                if (!candidate.IsFavorite && !candidate.IsTodo)
+                if (!_index[i].IsFavorite)
                 {
                     victimIndex = i;
                     break;
@@ -800,7 +634,7 @@ internal sealed class ClipboardStore
 
             if (victimIndex < 0)
             {
-                break; // 全是收藏/待办，无可淘汰
+                break; // 全是收藏，无可淘汰
             }
 
             var victim = _index[victimIndex];
@@ -820,9 +654,9 @@ internal sealed class ClipboardStore
         var entry = _index[index];
         _index.RemoveAt(index);
         _byHash.Remove(entry.Hash);
-        if (entry.IsPinned)
+        if (entry.IsFavorite)
         {
-            _pinnedCount--;
+            _favoriteCount--;
         }
 
         if (entry.Kind == ClipboardEntryKind.Image)
@@ -886,22 +720,46 @@ internal sealed class ClipboardStore
 
     private sealed class PersistedEntry
     {
-        public int K { get; set; }          // 0 = 文本, 1 = 图片
+        public int K { get; set; }          // 0 = 文本, 1 = 图片, 2 = 文件
         public string H { get; set; } = "0"; // 去重指纹（ulong 字符串，避免 JSON 数字精度问题）
-        public string? T { get; set; }      // 文本全文
+        public string? T { get; set; }      // 文本全文 / 文件路径清单
         public string? P { get; set; }      // 图片路径
         public int W { get; set; }          // 像素宽
         public int G { get; set; }          // 像素高
-        public long L { get; set; }         // PNG 字节数
+        public long L { get; set; }         // PNG 字节数 / 文件数
         public string? S { get; set; }      // 来源进程
         public long C { get; set; }         // CreatedAt.Ticks
-        public bool X { get; set; }         // 已固定
         public bool F { get; set; }         // 已收藏（永久保留）
-        public bool TD { get; set; }        // 待办（T 已被文本全文占用）
-        public bool AR { get; set; }        // 待办已归档
-        public long? AA { get; set; }       // 归档时刻 ticks
-        public long? PU { get; set; }       // 置顶到期 ticks
-        public long? RA { get; set; }       // 提醒时刻 ticks
+
+        /// <summary>
+        /// 旧版 v0.13 的"置顶"标记。只读兼容：加载时并入收藏（X → F），
+        /// 新快照不再写入 —— 置顶与收藏语义重叠，已合并为收藏一套。
+        /// </summary>
+        /// <remarks>
+        /// <see cref="JsonIgnoreCondition.WhenWritingDefault"/> 让旧字段在**写出**时省略，
+        /// 但**读取**照常生效（Condition 只作用于序列化）。不这么写的话，
+        /// 每条记录都会多带 6 个恒为默认值的字段，5000 条白占几百 KB。
+        /// </remarks>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool X { get; set; }
+
+        /// <summary>旧版的待办/提醒字段（TD/AR/AA/PU/RA）。保留声明只为读旧文件不报错，
+        /// 加载时一律丢弃；新快照不写入。System.Text.Json 对未知字段本就会忽略，
+        /// 这里显式保留是为了让"旧版数据被显式忽略"这件事在代码里可见。</summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool TD { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool AR { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public long? AA { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public long? PU { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public long? RA { get; set; }
     }
 
     private sealed class PersistedState
@@ -913,10 +771,10 @@ internal sealed class ClipboardStore
 
     private static readonly JsonSerializerOptions PersistOptions = new() { WriteIndented = false };
 
-    /// <summary>全量快照写盘（临时文件 + File.Replace 原子替换）。锁内取数，锁外写盘。</summary>
     /// <summary>
-    /// 落盘。**收藏/待办与普通历史分开存储**：
-    ///   - marksPath：收藏或待办的条目（含内容），永不淘汰，不受"重启保留历史"开关影响；
+    /// 全量快照写盘（临时文件 + File.Replace 原子替换）。锁内取数，锁外写盘。
+    /// **收藏与普通历史分开存储**：
+    ///   - marksPath：收藏条目（含内容），永不淘汰，不受"重启保留历史"开关影响；
     ///   - historyPath：其余条目。传 null 表示不写历史（持久化关闭时只保标记数据）。
     /// </summary>
     internal void Persist(string? historyPath, string marksPath)
@@ -947,13 +805,7 @@ internal sealed class ClipboardStore
                         T = text,
                         S = entry.SourceProcess,
                         C = entry.CreatedAt.Ticks,
-                        X = entry.IsPinned,
-                        F = entry.IsFavorite,
-                        TD = entry.IsTodo,
-                        PU = entry.PinnedUntil?.Ticks,
-                        RA = entry.RemindAt?.Ticks,
-                        AR = entry.IsTodoArchived,
-                        AA = entry.ArchivedAt?.Ticks
+                        F = entry.IsFavorite
                     });
                 }
                 else if (entry.Kind == ClipboardEntryKind.File)
@@ -973,13 +825,7 @@ internal sealed class ClipboardStore
                         L = entry.Length,
                         S = entry.SourceProcess,
                         C = entry.CreatedAt.Ticks,
-                        X = entry.IsPinned,
-                        F = entry.IsFavorite,
-                        TD = entry.IsTodo,
-                        PU = entry.PinnedUntil?.Ticks,
-                        RA = entry.RemindAt?.Ticks,
-                        AR = entry.IsTodoArchived,
-                        AA = entry.ArchivedAt?.Ticks
+                        F = entry.IsFavorite
                     });
                 }
                 else
@@ -1000,13 +846,7 @@ internal sealed class ClipboardStore
                         L = entry.Length,
                         S = entry.SourceProcess,
                         C = entry.CreatedAt.Ticks,
-                        X = entry.IsPinned,
-                        F = entry.IsFavorite,
-                        TD = entry.IsTodo,
-                        PU = entry.PinnedUntil?.Ticks,
-                        RA = entry.RemindAt?.Ticks,
-                        AR = entry.IsTodoArchived,
-                        AA = entry.ArchivedAt?.Ticks
+                        F = entry.IsFavorite
                     });
                 }
             }
@@ -1017,7 +857,7 @@ internal sealed class ClipboardStore
         var historyOnly = new List<PersistedEntry>(state.E.Count);
         foreach (var persisted in state.E)
         {
-            if (persisted.F || persisted.TD)
+            if (persisted.F)
             {
                 marksState.E.Add(persisted);
             }
@@ -1073,7 +913,7 @@ internal sealed class ClipboardStore
 
     /// <summary>
     /// 从快照恢复；文件不存在或损坏返回全新实例（损坏时不带病运行）。
-    /// **先读标记存储（收藏/待办，独立文件），再合并历史**：同一指纹以"在历史里"为准
+    /// **先读收藏存储（独立文件），再合并历史**：同一指纹以"在历史里"为准
     /// （MarksOnly=false），因此取消全部标记后它仍作为普通历史存在。
     /// 文本条目的指纹用全文重算，与原始哈希必然一致；图片条目的指纹是对
     /// 剪贴板原始字节算的，重算不出来，所以直接存进快照。
@@ -1173,17 +1013,11 @@ internal sealed class ClipboardStore
                         images++;
                     }
 
-                    entry.IsPinned = item.X;
-                    entry.IsFavorite = item.F;
-                    entry.IsTodo = item.TD;
-                    entry.IsTodoArchived = item.AR;
-                    entry.ArchivedAt = item.AA is { } aa ? new DateTime(aa) : null;
-                    entry.PinnedUntil = item.PU is { } pu ? new DateTime(pu) : null;
-                    entry.RemindAt = item.RA is { } ra ? new DateTime(ra) : null;
+                    entry.IsFavorite = item.F || item.X; // 旧版的置顶并入收藏
                     entry.MarksOnly = marksOrigin;
-                    if (entry.IsPinned)
+                    if (entry.IsFavorite)
                     {
-                        store._pinnedCount++;
+                        store._favoriteCount++;
                     }
 
                     store._index.Add(entry);   // 快照按新→旧顺序存，保持原序
@@ -1299,17 +1133,11 @@ internal sealed class ClipboardStore
                             item.P, item.S, new DateTime(item.C, DateTimeKind.Local));
                     }
 
-                    entry.IsPinned = item.X;
-                    entry.IsFavorite = item.F;
-                    entry.IsTodo = item.TD;
-                    entry.IsTodoArchived = item.AR;
-                    entry.ArchivedAt = item.AA is { } aa ? new DateTime(aa) : null;
-                    entry.PinnedUntil = item.PU is { } pu ? new DateTime(pu) : null;
-                    entry.RemindAt = item.RA is { } ra ? new DateTime(ra) : null;
+                    entry.IsFavorite = item.F || item.X; // 旧版的置顶并入收藏
                     entry.MarksOnly = marksOrigin;
-                    if (entry.IsPinned)
+                    if (entry.IsFavorite)
                     {
-                        _pinnedCount++;
+                        _favoriteCount++;
                     }
 
                     // 快照按新→旧存，_index 也是新→旧；按 CreatedAt 插到正确位置，

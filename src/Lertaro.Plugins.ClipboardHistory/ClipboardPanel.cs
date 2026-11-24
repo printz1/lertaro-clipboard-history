@@ -3,6 +3,7 @@ using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -44,7 +45,19 @@ internal static class ClipboardPanel
     private static TextBlock? _hint;
     private static IntPtr _previousForeground;
     private static ClipType _typeFilter = ClipType.All;
-    private static MarkFilter _markFilter = MarkFilter.None;
+
+    /// <summary>当前空间：历史 / 收藏 / 队列。←→ 切换，打开面板时恢复上次所在的空间。</summary>
+    private static PanelSpace _space = PanelSpace.History;
+
+    /// <summary>
+    /// 是否处于"浏览"状态（用过 ↑↓/jk 或点过行）。空格预览只在浏览态接管，
+    /// 保证在搜索框里正常打空格 —— 多关键词检索依赖空格，不能被预览键吃掉。
+    /// </summary>
+    private static bool _browsing;
+
+    /// <summary>当前检索关键词（供行内高亮用）。空 = 无高亮。</summary>
+    private static IReadOnlyList<string> _highlightTokens = [];
+
     private static System.Windows.Threading.DispatcherTimer? _refreshTimer;
     /// <summary>时间选择弹窗复用的主题画刷（与面板同一套采样值）。</summary>
     internal static Brush ThemeSurface => _themeSurface ?? SystemColors.WindowBrush;
@@ -67,6 +80,8 @@ internal static class ClipboardPanel
     private static Popup? _flyout;
     private static ListBoxItem? _flyoutItem;
     private static ContextMenu? _flyoutMenu;
+    /// <summary>当前浮窗是否由"按住空格"打开（松开空格要关掉它）。</summary>
+    private static bool _quickLook;
     private static System.Windows.Threading.DispatcherTimer? _flyoutCloseTimer;
     private static System.Windows.Threading.DispatcherTimer? _flyoutOpenTimer;
     private static ListBoxItem? _openPendingItem;
@@ -79,10 +94,7 @@ internal static class ClipboardPanel
     private static string _sourceSignature = string.Empty;
     private static bool _suppressComboEvents;
     private static Button? _closeButton;
-    private static Button? _notifyButton;
-    private static Popup? _notifyPopup;
-    private static bool _notifyTodayOnly = true;
-    private static long _justArchivedId;
+    private static Popup? _newEntryPopup;
 
     private static DateTime? _timeFilterFrom;
     private static DateTime? _timeFilterTo;
@@ -122,12 +134,12 @@ internal static class ClipboardPanel
         Image
     }
 
-    /// <summary>状态筛选（与类型筛选正交、可叠加）。None = 不筛。</summary>
-    private enum MarkFilter
+    /// <summary>面板的三个空间。它们是平级的工作区，不是筛选条件。</summary>
+    private enum PanelSpace
     {
-        None,
-        Favorite,
-        Todo
+        History,
+        Favorites,
+        Queue
     }
 
     private sealed class Row
@@ -239,10 +251,13 @@ internal static class ClipboardPanel
         _lastSignature = string.Empty;
         _sourceFilter = null;
         _sourceSignature = string.Empty;
+        _browsing = false;
+        _highlightTokens = [];
 
-        // 每次打开面板都回到"全部"视图：不残留上次的收藏/待办/类型/时间筛选
+        // 恢复上次所在的空间（历史/收藏/队列）：收藏是长期存放的地方，
+        // 每次打开都退回"历史"会让它很难用上。类型与时间筛选仍然重置，避免"东西不见了"。
+        _space = (PanelSpace)Math.Clamp(ClipboardSettings.Current.LastSpace, 0, 2);
         _typeFilter = ClipType.All;
-        _markFilter = MarkFilter.None;
         _timeFilterFrom = null;
         _timeFilterTo = null;
         _timeFilterLabel = null;
@@ -266,7 +281,7 @@ internal static class ClipboardPanel
 
         _watermark = new TextBlock
         {
-            Text = "直接输入即过滤，↑↓ 选择，Enter 粘贴",
+            Text = "输入即过滤，空格分隔多个关键词；↑↓ 选择，Enter 粘贴",
             FontSize = 14,
             Margin = new Thickness(10, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
@@ -276,6 +291,8 @@ internal static class ClipboardPanel
 
         _search.TextChanged += (_, _) =>
         {
+            // 一旦开始打字就退出浏览态：空格恢复成普通字符，←→ 恢复成光标移动
+            _browsing = false;
             UpdateWatermark();
             ScheduleRefresh(store);
         };
@@ -326,13 +343,13 @@ internal static class ClipboardPanel
         _hint = new TextBlock
         {
             FontSize = 12,
-            Width = 430, // 底部现在有三个按钮（收藏与待办 / 通知 / 关闭），留出空间避免被裁切
+            Width = 612,
             Margin = new Thickness(12, 0, 12, 0),
             TextAlignment = TextAlignment.Left,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
             Opacity = 0.65,
-            Text = "↑↓ 选择 · Enter 粘贴 · 右键更多操作 · Ctrl+F 收藏 · Ctrl+T 待办 · Ctrl+P 固定"
+            Text = "↑↓/jk 选择 · Enter 粘贴 · ←→ 切换历史/收藏/队列 · Ctrl+F 收藏 · Ctrl+Q 入队 · Ctrl+N 新建 · Del 删除"
         };
 
         // ---- 中部：列表（行高固定两行；全文走悬停浮窗，业内通行的 Ditto/CopyQ 模式）----
@@ -361,20 +378,22 @@ internal static class ClipboardPanel
 
         window.PreviewKeyDown += (_, e) =>
         {
+            var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+
             switch (e.Key)
             {
-                case Key.Escape when _notifyPopup is { IsOpen: true }:
-                    CloseNotificationLog();
-                    e.Handled = true;
-                    break;
-
-                case Key.Escape when ClipboardWhenPicker.IsOpen:
-                    ClipboardWhenPicker.Close();
+                case Key.Escape when _newEntryPopup is { IsOpen: true }:
+                    CloseNewEntryPopup();
                     e.Handled = true;
                     break;
 
                 case Key.Escape when _timelinePopup is { IsOpen: true }:
                     CloseTimeline();
+                    e.Handled = true;
+                    break;
+
+                case Key.Escape when _flyout is not null:
+                    CloseFlyout();
                     e.Handled = true;
                     break;
 
@@ -389,7 +408,14 @@ internal static class ClipboardPanel
                     break;
 
                 case Key.Enter:
-                    CopySelected(store);
+                    PasteSelected(store);
+                    e.Handled = true;
+                    break;
+
+                // 按住空格快速预览（松开即关）。只在浏览态生效：一旦在搜索框里打字，
+                // _browsing 立刻复位，空格恢复成普通字符 —— 多关键词检索依赖空格。
+                case Key.Space when _browsing && !e.IsRepeat:
+                    ShowQuickLook(store);
                     e.Handled = true;
                     break;
 
@@ -404,36 +430,61 @@ internal static class ClipboardPanel
                     e.Handled = true;
                     break;
 
+                // ←→ 切空间、j/k 漫游都只在浏览态接管，否则会抢走搜索框里的光标移动与字符输入
+                case Key.Left when _browsing:
+                    SwitchSpace(-1, store);
+                    e.Handled = true;
+                    break;
+
+                case Key.Right when _browsing:
+                    SwitchSpace(1, store);
+                    e.Handled = true;
+                    break;
+
                 // 焦点在搜索框里也要能用方向键选，所以在这一层拦
                 case Key.Down:
+                case Key.J when !ctrl:
+                    _browsing = true;
                     MoveSelection(1);
                     e.Handled = true;
                     break;
 
                 case Key.Up:
+                case Key.K when !ctrl:
+                    _browsing = true;
                     MoveSelection(-1);
                     e.Handled = true;
                     break;
 
-                case Key.P when (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control:
-                    TogglePin(store);
-                    e.Handled = true;
-                    break;
-
-                case Key.F when (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control:
+                case Key.F when ctrl:
                     ToggleFavorite(store);
                     e.Handled = true;
                     break;
 
-                case Key.T when (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control:
-                    ToggleTodo(store);
+                case Key.Q when ctrl:
+                    EnqueueSelected(store);
                     e.Handled = true;
                     break;
 
-                case Key.Delete when (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control:
+                case Key.N when ctrl:
+                    OpenNewEntryPopup(store);
+                    e.Handled = true;
+                    break;
+
+                case Key.Delete when ctrl:
                     DeleteSelected(store);
                     e.Handled = true;
                     break;
+            }
+        };
+
+        // 松开空格即关预览：这正是"按住看一眼"的手感，不需要再去点别处
+        window.PreviewKeyUp += (_, e) =>
+        {
+            if (e.Key == Key.Space && _quickLook)
+            {
+                CloseFlyout();
+                e.Handled = true;
             }
         };
 
@@ -456,11 +507,10 @@ internal static class ClipboardPanel
                 CloseTimeline();
             }
 
-            // 选择器/菜单点外面即收起
+            // 弹出层点外面即收起
             if (!inTimeHeader)
             {
-                ClipboardWhenPicker.Close();
-                CloseNotificationLog();
+                CloseNewEntryPopup();
             }
         };
 
@@ -477,14 +527,18 @@ internal static class ClipboardPanel
             _hint = null;
             _sourceCombo = null;
             _sourceFilter = null;
-            _notifyButton = null;
-            CloseNotificationLog();
+            _browsing = false;
+            _highlightTokens = [];
+            CloseNewEntryPopup();
             _highlighted = null;
             Rows.Clear();
             Thumbs.Clear();
             CloseFlyout();
             CloseTimeline();
-            ClipboardListener.Log("panel closed", LogLevel.Debug);
+
+            // 记住停留的空间：下次打开直接回到收藏或队列
+            ClipboardSettings.Current.RememberSpace((int)_space);
+            ClipboardListener.Log("panel closed (space=" + _space + ")", LogLevel.Debug);
         };
 
         var closeButton = new Button
@@ -498,24 +552,12 @@ internal static class ClipboardPanel
         closeButton.Click += (_, _) => window.Close();
 
         // 提示条与关闭按钮同行；日志记录 Footer 实际面板类型，便于针对性调整布局
-        var notifyButton = new Button
-        {
-            // 一眼看到今天有多少通知
-            Content = "通知 (今日 " + ClipboardNotificationLog.TodayCount + " / 共 " + ClipboardNotificationLog.Count + ")",
-            MinWidth = 160,
-            Margin = new Thickness(6, 0, 0, 0)
-        };
-
-        _notifyButton = notifyButton;
-        notifyButton.Click += (_, _) => OpenNotificationLog(ClipboardHistoryPlugin.Store!);
-
         window.Footer.Children.Insert(0, _hint);
-        window.Footer.Children.Add(notifyButton);
         window.Footer.Children.Add(closeButton);
         ClipboardListener.Log("footer panel type: " + window.Footer.GetType().Name, LogLevel.Debug);
 
         _window = window;
-        RebuildChips(store, accent); // 初始就要把"收藏/待办"两个 chip 一起建出来（否则不点类型筛选它们不出现）
+        RebuildChips(store, accent);
         Refresh(store);
         window.Show();
 
@@ -542,34 +584,82 @@ internal static class ClipboardPanel
         ClipboardListener.Log("panel shown, previous foreground captured", LogLevel.Debug);
     }
 
-    /// <summary>类型筛选 chip。文件与图片类型在后续版本接入数据后即可用。</summary>
-    private static UIElement MakeChip(string label, ClipType type, ClipboardStore store, Color accent)
+    /// <summary>
+    /// 空间切换 chip（历史 / 收藏 / 队列）。视觉上比类型筛选重一档：
+    /// 它是"换个工作区"，不是"筛一下"—— 两者混在一起会让人以为收藏只是个筛选条件。
+    /// </summary>
+    private static UIElement MakeSpaceChip(string label, PanelSpace space, ClipboardStore store, Color accent)
     {
-        var active = _typeFilter == type;
+        var active = _space == space;
 
         var text = new TextBlock
         {
             Text = label,
-            FontSize = 12,
-            Foreground = active ? new SolidColorBrush(accent) : _themeText ?? SystemColors.ControlTextBrush
+            FontSize = 12.5,
+            FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
+            Foreground = active ? new SolidColorBrush(accent) : _themeText ?? SystemColors.ControlTextBrush,
+            Opacity = active ? 1.0 : 0.72
         };
 
         var chip = new Border
         {
             Child = text,
-            Padding = new Thickness(10, 4, 10, 4),
+            Padding = new Thickness(12, 5, 12, 5),
             Margin = new Thickness(0, 0, 6, 0),
-            CornerRadius = new CornerRadius(10),
+            CornerRadius = new CornerRadius(6),
             BorderThickness = new Thickness(1),
-            BorderBrush = active ? new SolidColorBrush(accent) : Brushes.Transparent,
-            Background = active ? new SolidColorBrush(Color.FromArgb(28, accent.R, accent.G, accent.B)) : Brushes.Transparent,
+            BorderBrush = active
+                ? new SolidColorBrush(accent)
+                : _themeBorderBrush ?? SystemColors.ControlLightBrush,
+            Background = active
+                ? new SolidColorBrush(Color.FromArgb(24, accent.R, accent.G, accent.B))
+                : Brushes.Transparent,
             Cursor = Cursors.Hand
         };
 
-        // 类型筛选在"收藏 / 待办"视图里照样生效（可以只看"图片收藏"），不再置灰
+        chip.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            SetSpace(space, store);
+        };
+
+        return chip;
+    }
+
+    /// <summary>类型筛选 chip。</summary>
+    private static UIElement MakeChip(string label, ClipType type, ClipboardStore store, Color accent)
+    {
+        var active = _typeFilter == type && _space != PanelSpace.Queue;
+        var enabled = _space != PanelSpace.Queue;
+
+        var text = new TextBlock
+        {
+            Text = label,
+            FontSize = 12,
+            Foreground = active ? new SolidColorBrush(accent) : _themeText ?? SystemColors.ControlTextBrush,
+            Opacity = enabled ? 1.0 : 0.35
+        };
+
+        var chip = new Border
+        {
+            Child = text,
+            Padding = new Thickness(9, 4, 9, 4),
+            Margin = new Thickness(0, 0, 4, 0),
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            BorderBrush = active ? new SolidColorBrush(accent) : Brushes.Transparent,
+            Background = active
+                ? new SolidColorBrush(Color.FromArgb(22, accent.R, accent.G, accent.B))
+                : Brushes.Transparent,
+            Cursor = enabled ? Cursors.Hand : Cursors.Arrow,
+            IsEnabled = enabled
+        };
+
+        // 类型筛选在"收藏"空间照样生效（可以只看"图片收藏"）
         chip.MouseLeftButtonUp += (_, _) =>
         {
             _typeFilter = type;
+            _browsing = false;
             RebuildChips(store, accent);
             Refresh(store);
         };
@@ -586,6 +676,20 @@ internal static class ClipboardPanel
         }
 
         chips.Children.Clear();
+
+        // 左半：空间
+        chips.Children.Add(MakeSpaceChip(ChipLabel("历史", store.Count), PanelSpace.History, store, accent));
+        chips.Children.Add(MakeSpaceChip(ChipLabel("★ 收藏", store.FavoriteCount), PanelSpace.Favorites, store, accent));
+        chips.Children.Add(MakeSpaceChip(ChipLabel("队列", ClipboardPasteQueue.Count), PanelSpace.Queue, store, accent));
+
+        // 分隔：右侧是类型筛选，只在历史/收藏里有效
+        chips.Children.Add(new Border
+        {
+            Width = 1,
+            Margin = new Thickness(6, 4, 10, 4),
+            Background = _themeBorderBrush ?? SystemColors.ControlLightBrush
+        });
+
         foreach (var (label, type) in new[]
         {
             ("全部", ClipType.All),
@@ -596,74 +700,43 @@ internal static class ClipboardPanel
         {
             chips.Children.Add(MakeChip(label, type, store, accent));
         }
-
-        // 分隔：右侧是"状态筛选"，与类型筛选正交、可叠加
-        chips.Children.Add(new Border
-        {
-            Width = 1,
-            Margin = new Thickness(4, 4, 10, 4),
-            Background = _themeBorderBrush ?? SystemColors.ControlLightBrush
-        });
-
-        // 计数直接写在 chip 上：一眼能看到"我收藏了几条 / 还剩几件待办"，
-        // 不然点进去之前完全不知道里面有没有东西
-        var favorites = 0;
-        var todos = 0;
-        foreach (var entry in store.Snapshot())
-        {
-            if (entry.IsFavorite)
-            {
-                favorites++;
-            }
-
-            if (entry.IsTodo && !entry.IsTodoArchived)
-            {
-                todos++;
-            }
-        }
-
-        chips.Children.Add(MakeMarkChip(ChipLabel("★ 收藏", favorites), MarkFilter.Favorite, store, accent));
-        chips.Children.Add(MakeMarkChip(ChipLabel("☐ 待办", todos), MarkFilter.Todo, store, accent));
     }
 
     private static string ChipLabel(string label, int count) => count > 0 ? label + " " + count : label;
 
-    /// <summary>状态筛选 chip（收藏 / 待办）：开关式，可与类型、来源、时间叠加。</summary>
-    private static UIElement MakeMarkChip(string label, MarkFilter filter, ClipboardStore store, Color accent)
+    /// <summary>切到指定空间。重置浏览态，避免 ←→ 之后空格还在预览。</summary>
+    private static void SetSpace(PanelSpace space, ClipboardStore store)
     {
-        var active = _markFilter == filter;
-
-        var text = new TextBlock
+        if (_space == space)
         {
-            Text = label,
-            FontSize = 12,
-            FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
-            Foreground = active ? new SolidColorBrush(accent) : _themeText ?? SystemColors.ControlTextBrush
-        };
+            return;
+        }
 
-        var chip = new Border
+        _space = space;
+        _browsing = false;
+        CloseFlyout();
+        CloseTimeline();
+
+        RebuildChips(store, GetAccentColor());
+        Refresh(store);
+
+        if (_search is not null)
         {
-            Child = text,
-            Padding = new Thickness(10, 4, 10, 4),
-            Margin = new Thickness(0, 0, 6, 0),
-            CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(1),
-            BorderBrush = active ? new SolidColorBrush(accent) : Brushes.Transparent,
-            Background = active
-                ? new SolidColorBrush(Color.FromArgb(28, accent.R, accent.G, accent.B))
-                : Brushes.Transparent,
-            Cursor = Cursors.Hand
-        };
-
-        chip.MouseLeftButtonUp += (_, _) =>
-        {
-            _markFilter = active ? MarkFilter.None : filter; // 再点一次取消
-            RebuildChips(store, accent);
-            Refresh(store);
-        };
-
-        return chip;
+            _search.Focus();
+        }
     }
+
+    /// <summary>←→ 在三个空间之间循环。</summary>
+    private static void SwitchSpace(int delta, ClipboardStore store)
+    {
+        var count = 3;
+        var next = ((int)_space + delta % count + count) % count;
+        SetSpace((PanelSpace)next, store);
+    }
+
+    private static Color GetAccentColor() => IsDarkTheme()
+        ? Color.FromRgb(0x5D, 0xCA, 0xA5)
+        : Color.FromRgb(0x0F, 0x6E, 0x56);
 
     /// <summary>
     /// 去抖刷新：打字时只记一次待办，停手 RefreshDebounceMs 之后才真正重建列表。
@@ -696,10 +769,27 @@ internal static class ClipboardPanel
             return;
         }
 
-        // 直接调用（固定 / 删除 / 打字后立刻回车）时取消挂起的去抖刷新，避免同一结果重建两次
+        // 直接调用（收藏 / 删除 / 打字后立刻回车）时取消挂起的去抖刷新，避免同一结果重建两次
         _refreshTimer?.Stop();
 
         FillSourceCombo(store);
+
+        // 队列是独立工作区：内容来自内存队列，不参与搜索与筛选
+        if (_space == PanelSpace.Queue)
+        {
+            RefreshQueue(store);
+            return;
+        }
+
+        if (_search is not null)
+        {
+            _search.IsEnabled = true;
+        }
+
+        if (_sourceCombo is not null)
+        {
+            _sourceCombo.IsEnabled = true;
+        }
 
         var filter = _search?.Text?.Trim() ?? string.Empty;
         if (_sourceFilter is not null)
@@ -708,50 +798,34 @@ internal static class ClipboardPanel
             filter = filter.Length > 0 ? filter + " from:" + _sourceFilter : "from:" + _sourceFilter;
         }
 
-        // 标记视图：点筛选行的 ★ 收藏 / ☐ 待办 进入；主界面同样会显示被标记的条目
-        var marksView = _markFilter != MarkFilter.None;
-        var todoView = _markFilter == MarkFilter.Todo;
-        var matched = marksView
-            ? store.Snapshot()
-            : store.Search(filter.Length == 0 ? null : filter, MaxRows, IsMatch);
+        // 高亮关键词与检索用同一份解析结果，避免"搜到了却没高亮"
+        _highlightTokens = ClipboardSearchQuery.Parse(filter).Keywords;
+        var matched = store.Search(filter.Length == 0 ? null : filter, MaxRows, IsMatch);
+
+        var favorites = new List<ClipboardIndexEntry>();
+        var normal = new List<ClipboardIndexEntry>();
+        var signature = new StringBuilder(512);
+        var visible = 0;
+        var favoritesView = _space == PanelSpace.Favorites;
 
         // 一次遍历同时完成：类型过滤、分组、渲染签名。
         // 签名与上次一致就不动视觉树（输错又删掉等场景），整棵子树重建就此免掉。
-        var todos = new List<ClipboardIndexEntry>();
-        var favorites = new List<ClipboardIndexEntry>();
-        var pinned = new List<ClipboardIndexEntry>();
-        var normal = new List<ClipboardIndexEntry>();
-        var archived = new List<ClipboardIndexEntry>();
-        var signature = new StringBuilder(512);
-        var visible = 0;
-
         foreach (var entry in matched)
         {
-            if (marksView)
+            if (favoritesView && !entry.IsFavorite)
             {
-                // 标记页：只收当前筛选对应的标记
-                var wanted = todoView ? entry.IsTodo : entry.IsFavorite;
-                if (!wanted)
-                {
-                    continue;
-                }
-            }
-            else if (entry.IsTodoArchived)
-            {
-                // 已完成的待办不在主界面添噪音，只在"待办"视图的"已归档"里看
                 continue;
             }
 
-            // 类型筛选在两个视图里都生效（可以只看"图片收藏"）
+            // 类型筛选在两个空间都生效（可以只看"图片收藏"）
             if (!PassesTypeFilter(entry))
             {
                 continue;
             }
 
-            // 时间筛选（区间）：对收藏 / 待办 / 置顶不生效 —— 重要的东西不该被"看今天"筛没了
-            var timeExempt = entry.IsFavorite || entry.IsTodo || entry.IsPinned;
+            // 时间筛选对收藏不生效 —— 重要的东西不该被"看今天"筛没了
             if (_timeFilterFrom is not null
-                && !timeExempt
+                && !entry.IsFavorite
                 && (entry.CreatedAt < _timeFilterFrom.Value
                     || entry.CreatedAt > (_timeFilterTo ?? DateTime.MaxValue)))
             {
@@ -760,45 +834,13 @@ internal static class ClipboardPanel
 
             visible++;
 
-            // 签名带上标记位：只改标记（Ctrl+F / Ctrl+T / Ctrl+P）时列表顺序可能没变，
-            // 不带标记位就会因为"签名没变"跳过重建，行首的 ★/☐ 要等下一次刷新才出现
-            signature.Append(entry.Id)
-                .Append(entry.IsFavorite ? 'F' : '-')
-                .Append(entry.IsTodo ? 'T' : '-')
-                .Append(entry.IsPinned ? 'P' : '-')
-                .Append(entry.IsTodoArchived ? 'A' : '-')
-                .Append(',');
+            // 签名带上收藏位：只改标记时列表顺序可能没变，
+            // 不带标记位就会因为"签名没变"跳过重建，行首的 ★ 要等下一次刷新才出现
+            signature.Append(entry.Id).Append(entry.IsFavorite ? 'F' : '-').Append(',');
 
-            if (marksView)
-            {
-                if (!todoView)
-                {
-                    favorites.Add(entry);
-                }
-                else if (entry.IsTodoArchived)
-                {
-                    archived.Add(entry);
-                }
-                else
-                {
-                    todos.Add(entry);
-                }
-
-                continue;
-            }
-
-            // 主界面：被标记的内容也留在列表里（归到顶部固定分组），不再"收藏完就消失"
-            if (entry.IsTodo)
-            {
-                todos.Add(entry);
-            }
-            else if (entry.IsFavorite)
+            if (entry.IsFavorite)
             {
                 favorites.Add(entry);
-            }
-            else if (entry.IsPinned)
-            {
-                pinned.Add(entry);
             }
             else
             {
@@ -806,32 +848,7 @@ internal static class ClipboardPanel
             }
         }
 
-        // 待办按紧急度排序（有提醒的按时间升序）—— 主界面的待办分组与待办视图一致
-        SortTodos(todos);
-
-        // 标记视图里类型/来源/搜索都不参与筛选 —— 一并置灰，行为与视觉一致
-        if (_search is not null)
-        {
-            _search.IsEnabled = !marksView;
-        }
-
-        if (_sourceCombo is not null)
-        {
-            _sourceCombo.IsEnabled = !marksView;
-        }
-
-        // 自检日志：标记条目为什么没出现在主界面，看这一行就能定位（类型筛选/时间筛选/标记计数）
-        ClipboardListener.Log(
-            "panel refresh: total=" + store.Count + " type=" + _typeFilter + " mark=" + _markFilter
-                + " time=" + (_timeFilterFrom is null ? "off" : "on")
-                + " source=" + (_sourceFilter ?? "-")
-                + " visible=" + visible + " pinned=" + pinned.Count + " archived=" + archived.Count
-                + " normal=" + normal.Count
-                + " marksInStore=" + CountMarked(store),
-            LogLevel.Debug);
-
-        signature.Append('|').Append(visible).Append('|').Append(store.PinnedCount);
-        signature.Append('|').Append((int)_markFilter);
+        signature.Append('|').Append((int)_space).Append('|').Append(visible).Append('|').Append(store.FavoriteCount);
         signature.Append('|').Append(_timeFilterFrom?.Ticks ?? 0).Append('-').Append(_timeFilterTo?.Ticks ?? 0);
         var sign = signature.ToString();
 
@@ -850,91 +867,63 @@ internal static class ClipboardPanel
             Rows.Clear();
             _highlighted = null;
 
-            if (marksView)
+            if (favoritesView)
             {
-                // 收藏视图：一条"收藏"段；待办视图：待办 + 已归档 两段
-                if (!todoView)
+                if (favorites.Count > 0)
                 {
-                    if (favorites.Count > 0)
+                    _list.Items.Add(MakeGroupHeader("收藏", favorites.Count, store, clickable: false));
+                    foreach (var entry in favorites)
                     {
-                        _list.Items.Add(MakeGroupHeader("收藏", favorites.Count, store, clickable: false));
-                        foreach (var entry in favorites)
-                        {
-                            AddRow(entry, store);
-                        }
+                        AddRow(entry, store);
                     }
                 }
                 else
                 {
-                    if (todos.Count > 0)
-                    {
-                        _list.Items.Add(MakeGroupHeader("待办", todos.Count, store, clickable: false));
-                        foreach (var entry in todos)
-                        {
-                            AddRow(entry, store);
-                        }
-                    }
-
-                    if (archived.Count > 0)
-                    {
-                        _list.Items.Add(MakeGroupHeader("已归档", archived.Count, store, clickable: false));
-                        foreach (var entry in archived)
-                        {
-                            AddRow(entry, store);
-                        }
-                    }
+                    _list.Items.Add(store.FavoriteCount == 0
+                        ? MakeEmptyHint("还没有收藏", "在历史里选中条目按 Ctrl+F 收藏，或按 Ctrl+N 直接新建一条")
+                        : MakeEmptyHint("当前筛选下没有收藏", "收藏里没有符合这个类型或关键词的条目，放宽条件再试"));
                 }
             }
             else
             {
-            // 收藏 / 待办 / 置顶 各自成组放最上面：标记过的条目仍然留在主界面
-            //（旧行为是"收藏后从主列表消失"，只会让人以为东西丢了），时间轴里不重复出现
-            if (todos.Count > 0)
-            {
-                _list.Items.Add(MakeGroupHeader("待办", todos.Count, store, clickable: false));
-                foreach (var entry in todos)
+                // 收藏单独成组放最上面，同时也留在下面的时间轴里 —— 收藏不等于"从历史移走"
+                if (favorites.Count > 0)
                 {
+                    _list.Items.Add(MakeGroupHeader("收藏", favorites.Count, store, clickable: false));
+                    foreach (var entry in favorites)
+                    {
+                        AddRow(entry, store);
+                    }
+                }
+
+                var groupCounts = new Dictionary<string, int>();
+                foreach (var entry in normal)
+                {
+                    var label = GroupLabel(entry.CreatedAt);
+                    groupCounts[label] = groupCounts.TryGetValue(label, out var n) ? n + 1 : 1;
+                }
+
+                string? currentGroup = null;
+                foreach (var entry in normal)
+                {
+                    var group = GroupLabel(entry.CreatedAt);
+                    if (group != currentGroup)
+                    {
+                        currentGroup = group;
+                        _list.Items.Add(MakeGroupHeader(group, groupCounts.TryGetValue(group, out var c) ? c : 0, store, clickable: true));
+                    }
+
                     AddRow(entry, store);
                 }
-            }
 
-            if (favorites.Count > 0)
-            {
-                _list.Items.Add(MakeGroupHeader("收藏", favorites.Count, store, clickable: false));
-                foreach (var entry in favorites)
+                if (normal.Count == 0 && favorites.Count == 0)
                 {
-                    AddRow(entry, store);
+                    _list.Items.Add(MakeEmptyHint(
+                        filter.Length > 0 ? "没有匹配的记录" : "历史还是空的",
+                        filter.Length > 0
+                            ? "多个关键词用空格分隔；退格可以逐步放宽条件"
+                            : "复制点什么就会出现在这里"));
                 }
-            }
-
-            if (pinned.Count > 0)
-            {
-                _list.Items.Add(MakeGroupHeader("置顶", pinned.Count, store, clickable: false));
-                foreach (var entry in pinned)
-                {
-                    AddRow(entry, store);
-                }
-            }
-
-            var groupCounts = new Dictionary<string, int>();
-            foreach (var entry in normal)
-            {
-                var label = GroupLabel(entry.CreatedAt);
-                groupCounts[label] = groupCounts.TryGetValue(label, out var n) ? n + 1 : 1;
-            }
-
-            string? currentGroup = null;
-            foreach (var entry in normal)
-            {
-                var group = GroupLabel(entry.CreatedAt);
-                if (group != currentGroup)
-                {
-                    currentGroup = group;
-                    _list.Items.Add(MakeGroupHeader(group, groupCounts.TryGetValue(group, out var c) ? c : 0, store, clickable: true));
-                }
-
-                AddRow(entry, store);
-            }
             }
 
             if (Rows.Count > 0)
@@ -952,7 +941,197 @@ internal static class ClipboardPanel
     }
 
     /// <summary>
-    /// 底部提示：显示多少条 / 库里共多少条 + 收藏·待办·置顶计数。
+    /// 队列空间。条目持有内容快照，所以不查历史、不参与搜索。
+    /// 顺序按"接下来会取出的顺序"显示：FIFO 正序、LIFO 倒序。
+    /// </summary>
+    private static void RefreshQueue(ClipboardStore store)
+    {
+        if (_list is null)
+        {
+            return;
+        }
+
+        // 队列没有可检索的正文，搜索框与来源筛选在这里是无效控件，直接置灰
+        if (_search is not null)
+        {
+            _search.IsEnabled = false;
+        }
+
+        if (_sourceCombo is not null)
+        {
+            _sourceCombo.IsEnabled = false;
+        }
+
+        var items = ClipboardPasteQueue.Snapshot();
+        var ordered = ClipboardPasteQueue.Lifo ? Enumerable.Reverse(items).ToList() : items.ToList();
+
+        var signature = new StringBuilder(128);
+        signature.Append("Q|").Append(ClipboardPasteQueue.Lifo ? 'L' : 'F').Append('|').Append(ordered.Count);
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var item = ordered[i];
+            signature.Append('|').Append(i).Append(':').Append(item.EnqueuedAt.Ticks).Append(':').Append(item.Preview);
+        }
+
+        var sign = signature.ToString();
+        if (sign == _lastSignature && _list.Items.Count > 0)
+        {
+            UpdateHint(store, ordered.Count);
+            return;
+        }
+
+        _lastSignature = sign;
+
+        _rebuilding = true;
+        try
+        {
+            _list.Items.Clear();
+            Rows.Clear();
+            _highlighted = null;
+
+            if (ordered.Count == 0)
+            {
+                _list.Items.Add(MakeEmptyHint(
+                    "队列是空的",
+                    "在历史里选中条目按 Ctrl+Q 加入；回到这里按 Enter 逐条取出粘贴"));
+            }
+            else
+            {
+                var mode = ClipboardPasteQueue.Lifo ? "后入先出" : "先入先出";
+                _list.Items.Add(MakeGroupHeader("队列 · " + mode + " / 共 " + ordered.Count + " 条", ordered.Count, store, clickable: false));
+                foreach (var item in ordered)
+                {
+                    AddQueueRow(item, store);
+                }
+            }
+        }
+        finally
+        {
+            _rebuilding = false;
+        }
+
+        UpdateAccents();
+        UpdateHint(store, ordered.Count);
+    }
+
+    /// <summary>空状态提示：一句话说明现状 + 一句话说明下一步怎么做。</summary>
+    private static ListBoxItem MakeEmptyHint(string title, string detail)
+    {
+        var stack = new StackPanel
+        {
+            Margin = new Thickness(4, 18, 4, 8),
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 13,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Opacity = 0.7,
+            Foreground = _themeText ?? SystemColors.ControlTextBrush
+        });
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = detail,
+            FontSize = 11.5,
+            Margin = new Thickness(0, 4, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Opacity = 0.5,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            Foreground = _themeText ?? SystemColors.ControlTextBrush
+        });
+
+        return new ListBoxItem
+        {
+            Focusable = false,
+            IsEnabled = false,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = stack
+        };
+    }
+
+    /// <summary>队列行：两行文本，没有缩略图与高亮 —— 队列只关心顺序和内容摘要。</summary>
+    private static void AddQueueRow(ClipboardQueueItem item, ClipboardStore store)
+    {
+        if (_list is null)
+        {
+            return;
+        }
+
+        var stack = new StackPanel();
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = item.Preview,
+            FontSize = 13,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            Foreground = _themeText ?? SystemColors.ControlTextBrush
+        });
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = item.Subtitle,
+            FontSize = 11.5,
+            Opacity = 0.6,
+            Margin = new Thickness(0, 2, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Foreground = _themeText ?? SystemColors.ControlTextBrush
+        });
+
+        var row = new ListBoxItem
+        {
+            Content = stack,
+            Padding = new Thickness(8, 6, 8, 6),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Tag = item
+        };
+
+        row.ContextMenu = BuildQueueMenu(item, store);
+        row.MouseDoubleClick += (_, _) => PasteQueueItem(item, store);
+
+        _list.Items.Add(row);
+    }
+
+    private static ContextMenu BuildQueueMenu(ClipboardQueueItem item, ClipboardStore store)
+    {
+        var menu = new ContextMenu
+        {
+            Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint,
+            FontSize = 12.5,
+            Background = _themeSurface ?? SystemColors.WindowBrush,
+            BorderBrush = _themeBorderBrush ?? SystemColors.ControlDarkBrush,
+            Foreground = _themeText ?? SystemColors.ControlTextBrush
+        };
+
+        menu.Items.Add(NewMenuItem("粘贴这一条", () => PasteQueueItem(item, store)));
+        menu.Items.Add(NewMenuItem("从队列移除", () =>
+        {
+            ClipboardPasteQueue.Remove(item);
+            RebuildChips(store, GetAccentColor());
+            Refresh(store);
+        }));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(NewMenuItem(ClipboardPasteQueue.Lifo ? "改为先入先出" : "改为后入先出", () =>
+        {
+            ClipboardPasteQueue.Lifo = !ClipboardPasteQueue.Lifo;
+            Refresh(store);
+        }));
+        menu.Items.Add(NewMenuItem("清空队列", () =>
+        {
+            ClipboardPasteQueue.Clear();
+            RebuildChips(store, GetAccentColor());
+            Refresh(store);
+        }));
+
+        return menu;
+    }
+
+    /// <summary>
+    /// 底部提示：当前空间的条数 + 该空间的关键操作。
     /// visible 传 -1 表示"用当前已渲染的行数"（时间线重开时刷提示用）。
     /// </summary>
     private static void UpdateHint(ClipboardStore store, int visible = -1)
@@ -962,46 +1141,25 @@ internal static class ClipboardPanel
             return;
         }
 
-        var favorites = 0;
-        var todos = 0;
-        foreach (var entry in store.Snapshot())
+        var shown = visible >= 0 ? visible : Rows.Count;
+        var searching = !string.IsNullOrEmpty(_search?.Text);
+
+        _hint.Text = _space switch
         {
-            if (entry.IsFavorite)
-            {
-                favorites++;
-            }
+            PanelSpace.Queue => ClipboardPasteQueue.Count == 0
+                ? "队列为空 · 在历史里选中条目按 Ctrl+Q 加入"
+                : "队列 " + ClipboardPasteQueue.Count + " 条 · "
+                    + (ClipboardPasteQueue.Lifo ? "后入先出" : "先入先出")
+                    + " · Enter 取出下一条",
 
-            if (entry.IsTodo && !entry.IsTodoArchived)
-            {
-                todos++;
-            }
-        }
+            PanelSpace.Favorites => "收藏 " + store.FavoriteCount + " 条"
+                + (searching ? " · 匹配 " + shown : string.Empty)
+                + " · Enter 粘贴 · Ctrl+F 取消收藏",
 
-        var parts = new List<string>(3);
-        if (favorites > 0)
-        {
-            parts.Add("收藏 " + favorites);
-        }
-
-        if (todos > 0)
-        {
-            parts.Add("待办 " + todos);
-        }
-
-        if (store.PinnedCount > 0)
-        {
-            parts.Add("置顶 " + store.PinnedCount);
-        }
-
-        var badges = parts.Count > 0 ? "（" + string.Join(" · ", parts) + "）" : string.Empty;
-        var markings = _markFilter == MarkFilter.Favorite
-            ? "【收藏】"
-            : _markFilter == MarkFilter.Todo ? "【待办】" : string.Empty;
-
-        // 筛选时仍写"共 N 条"会让人以为筛选没生效，所以直接说"显示 X / 共 N 条"
-        _hint.Text = markings
-            + (_timeFilterLabel is null ? string.Empty : "已筛选 " + _timeFilterLabel + " · ")
-            + "显示 " + (visible >= 0 ? visible : Rows.Count) + " / 共 " + store.Count + " 条" + badges;
+            _ => (_timeFilterLabel is null ? string.Empty : "已筛选 " + _timeFilterLabel + " · ")
+                + "显示 " + shown + " / 共 " + store.Count + " 条"
+                + (store.FavoriteCount > 0 ? " · 收藏 " + store.FavoriteCount : string.Empty)
+        };
     }
 
     private static void AddRow(ClipboardIndexEntry entry, ClipboardStore store)
@@ -1403,19 +1561,7 @@ internal static class ClipboardPanel
         // 水平居中，而 Auto 列的宽度是"整条文本的期望宽度"，于是 3px 的条子会跑到行中间，
         // 看起来就是一条莫名其妙的绿线（用户已经反馈过一次"不知道这是什么、很影响"）。
         // 选中反馈交给宿主 ListBoxItem 自带的行高亮 + 下面 UpdateAccents 的字重变化。
-        var preview = new TextBlock
-        {
-            Text = entry.Preview,
-            FontSize = 13,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            TextWrapping = TextWrapping.NoWrap
-        };
-
-        if (entry.IsTodoArchived)
-        {
-            preview.TextDecorations = TextDecorations.Strikethrough;
-            preview.Opacity = 0.55;
-        }
+        var preview = BuildPreviewBlock(entry, store);
 
         var meta = new TextBlock
         {
@@ -1430,7 +1576,7 @@ internal static class ClipboardPanel
         textColumn.Children.Add(preview);
         textColumn.Children.Add(meta);
 
-        // 行首标记：★ 只作展示；☐ 是可点的小热区（点击 = 归档 / 取消归档）
+        // 行首标记：★ 只作展示，收藏状态一眼可辨
         var markers = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -1446,11 +1592,6 @@ internal static class ClipboardPanel
                 Margin = new Thickness(0, 0, 4, 0),
                 Foreground = _accentBrush
             });
-        }
-
-        if (entry.IsTodo)
-        {
-            markers.Children.Add(MakeTodoBox(entry, store));
         }
 
         // 列布局：0 = 行首标记（没标记就不占列）｜1 = 图片缩略图｜末列（星号）= 文字。
@@ -1489,15 +1630,6 @@ internal static class ClipboardPanel
         Grid.SetColumn(textColumn, grid.ColumnDefinitions.Count - 1);
         grid.Children.Add(textColumn);
 
-        // 刚归档的那一行：文字淡下去作为反馈（不再画横杠 —— 那也是一条绿线）
-        if (_justArchivedId == entry.Id)
-        {
-            _justArchivedId = 0;
-            var fade = new System.Windows.Media.Animation.DoubleAnimation(
-                1.0, 0.55, TimeSpan.FromMilliseconds(240));
-            preview.BeginAnimation(UIElement.OpacityProperty, fade);
-        }
-
         var item = new ListBoxItem
         {
             Content = grid,
@@ -1510,6 +1642,163 @@ internal static class ClipboardPanel
         item.ContextMenu = BuildRowMenu(entry, store);
 
         return (item, thumbnail);
+    }
+
+    /// <summary>
+    /// 预览行。有关键词时高亮命中处；若命中点不在行内预览的可见范围（长文本），
+    /// 改用它附近的一段摘要 —— 否则会出现"明明搜到了，行里却看不到那个词"。
+    /// </summary>
+    private static TextBlock BuildPreviewBlock(ClipboardIndexEntry entry, ClipboardStore store)
+    {
+        var block = new TextBlock
+        {
+            FontSize = 13,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            Foreground = _themeText ?? SystemColors.ControlTextBrush
+        };
+
+        var text = entry.Preview;
+
+        if (_highlightTokens.Count == 0 || entry.Kind == ClipboardEntryKind.Image)
+        {
+            block.Text = text;
+            return block;
+        }
+
+        if (ClipboardSearchQuery.FirstMatchIndex(text, _highlightTokens) < 0)
+        {
+            var snippet = BuildMatchSnippet(entry, store);
+            if (snippet is not null)
+            {
+                text = snippet;
+            }
+        }
+
+        AddHighlightedRuns(block, text, _highlightTokens);
+        return block;
+    }
+
+    /// <summary>取第一个命中点前后各一段作为摘要，两侧截断处补省略号。</summary>
+    private static string? BuildMatchSnippet(ClipboardIndexEntry entry, ClipboardStore store)
+    {
+        var full = store.TryGetText(entry.Id);
+        if (string.IsNullOrEmpty(full))
+        {
+            return null;
+        }
+
+        var at = ClipboardSearchQuery.FirstMatchIndex(full, _highlightTokens);
+        if (at < 0)
+        {
+            return null;
+        }
+
+        const int Lead = 24;
+        const int Tail = 66;
+        var start = Math.Max(0, at - Lead);
+        var end = Math.Min(full.Length, at + Tail);
+
+        // 换行会破坏"行高恒定两行"的约定，统一压成空格
+        var snippet = ClipboardIndexEntry.SanitizeLine(full[start..end]);
+
+        if (start > 0)
+        {
+            snippet = "…" + snippet;
+        }
+
+        if (end < full.Length)
+        {
+            snippet += "…";
+        }
+
+        return snippet;
+    }
+
+    /// <summary>
+    /// 把命中片段做成 Run 并加底色。重叠/相邻的命中合并，避免相邻 Run 之间出现接缝。
+    /// 浅色主题用淡黄底，深色主题用暗琥珀底 + 亮字 —— 两种主题下都不刺眼。
+    /// </summary>
+    private static void AddHighlightedRuns(TextBlock block, string text, IReadOnlyList<string> tokens)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        var ranges = new List<(int Start, int End)>();
+        foreach (var token in tokens)
+        {
+            if (string.IsNullOrEmpty(token))
+            {
+                continue;
+            }
+
+            var from = 0;
+            while (from < text.Length && ranges.Count < 64)
+            {
+                var at = text.IndexOf(token, from, StringComparison.OrdinalIgnoreCase);
+                if (at < 0)
+                {
+                    break;
+                }
+
+                ranges.Add((at, at + token.Length));
+                from = at + Math.Max(1, token.Length);
+            }
+        }
+
+        if (ranges.Count == 0)
+        {
+            block.Text = text;
+            return;
+        }
+
+        ranges.Sort((a, b) => a.Start.CompareTo(b.Start));
+
+        var dark = IsDarkTheme();
+        var background = new SolidColorBrush(dark
+            ? Color.FromRgb(0x4A, 0x3F, 0x16)
+            : Color.FromRgb(0xFF, 0xF0, 0xB8));
+        background.Freeze();
+
+        var highlightText = dark ? new SolidColorBrush(Color.FromRgb(0xFF, 0xD4, 0x79)) : null;
+        highlightText?.Freeze();
+
+        var cursor = 0;
+        foreach (var range in ranges)
+        {
+            var start = Math.Max(range.Start, cursor);
+            if (start >= text.Length)
+            {
+                break;
+            }
+
+            var end = Math.Min(range.End, text.Length);
+            if (end <= start)
+            {
+                continue;
+            }
+
+            if (start > cursor)
+            {
+                block.Inlines.Add(new Run(text[cursor..start]));
+            }
+
+            var run = new Run(text[start..end]) { Background = background };
+            if (highlightText is not null)
+            {
+                run.Foreground = highlightText;
+            }
+
+            block.Inlines.Add(run);
+            cursor = end;
+        }
+
+        if (cursor < text.Length)
+        {
+            block.Inlines.Add(new Run(text[cursor..]));
+        }
     }
 
     /// <summary>
@@ -1830,6 +2119,7 @@ internal static class ClipboardPanel
         _flyout = null;
         _flyoutItem = null;
         _flyoutMenu = null;
+        _quickLook = false;
     }
 
     /// <summary>
@@ -2011,13 +2301,6 @@ internal static class ClipboardPanel
             _closeButton.Background = surface; // 模板用 TemplateBinding Background，不赋值就是默认灰底
         }
 
-        if (_notifyButton is not null)
-        {
-            _notifyButton.Template = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(CloseButtonTemplateXaml);
-            _notifyButton.Foreground = textBrush;
-            _notifyButton.Background = surface;
-        }
-
         // 主题采样发生在 Loaded 之后（要等宿主把搜索框画出来才能采到真实配色），
         // 晚于首次 RebuildChips，所以这里再建一次 chip：深色主题下 chip 文字才会是亮色。
         if (ClipboardHistoryPlugin.Store is { } store && _accentBrush is SolidColorBrush accentBrush)
@@ -2137,184 +2420,6 @@ internal static class ClipboardPanel
         </ControlTemplate>
         """;
 
-    /// <summary>
-    /// 通知记录：浮窗 8 秒就消失，这里让用户事后还能看到"刚才提醒了什么"
-    /// （用户明确反馈："如果他消失了，我没有任何地方能看到他的通知"）。
-    /// </summary>
-    private static void OpenNotificationLog(ClipboardStore store)
-    {
-        CloseNotificationLog();
-        CloseTimeline();
-        ClipboardWhenPicker.Close();
-
-        var all = ClipboardNotificationLog.Snapshot();
-        var today = DateTime.Today;
-        var entries = _notifyTodayOnly
-            ? all.Where(item => new DateTime(item.At).Date == today).ToList()
-            : all;
-
-        var root = new StackPanel { MinWidth = 340 };
-
-        // 今日 / 全部 切换（默认今日，一眼看到今天有多少条）
-        var scopeRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Margin = new Thickness(8, 2, 8, 4)
-        };
-
-        scopeRow.Children.Add(ScopeChip("今日 " + all.Count(i => new DateTime(i.At).Date == today), _notifyTodayOnly, () =>
-        {
-            _notifyTodayOnly = true;
-            CloseNotificationLog();
-            OpenNotificationLog(store);
-        }));
-
-        scopeRow.Children.Add(ScopeChip("全部 " + all.Count, !_notifyTodayOnly, () =>
-        {
-            _notifyTodayOnly = false;
-            CloseNotificationLog();
-            OpenNotificationLog(store);
-        }));
-
-        root.Children.Add(scopeRow);
-
-        root.Children.Add(new TextBlock
-        {
-            Text = (_notifyTodayOnly ? "今日通知" : "全部通知") + "（" + entries.Count + " 条）",
-            FontSize = 11.5,
-            FontWeight = FontWeights.SemiBold,
-            Opacity = 0.6,
-            Margin = new Thickness(10, 2, 10, 6),
-            Foreground = ThemeText
-        });
-
-        if (entries.Count == 0)
-        {
-            root.Children.Add(new TextBlock
-            {
-                Text = "暂无通知。待办提醒或置顶到期后会记录在这里。",
-                FontSize = 12,
-                Opacity = 0.6,
-                Margin = new Thickness(10, 0, 10, 8),
-                TextWrapping = TextWrapping.Wrap,
-                Foreground = ThemeText
-            });
-        }
-
-        foreach (var item in entries)
-        {
-            var at = new DateTime(item.At);
-            var label = (item.Kind == (int)ClipboardDueKind.Remind ? "待办提醒" : "置顶到期")
-                + " · " + at.ToString("MM-dd HH:mm");
-
-            var row = new Border
-            {
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(10, 6, 10, 6),
-                Margin = new Thickness(2, 1, 2, 1),
-                Background = Brushes.Transparent,
-                Cursor = Cursors.Hand
-            };
-
-            var stack = new StackPanel();
-            stack.Children.Add(new TextBlock
-            {
-                Text = label,
-                FontSize = 11,
-                Opacity = 0.6,
-                Foreground = ThemeText
-            });
-            stack.Children.Add(new TextBlock
-            {
-                Text = item.Preview,
-                FontSize = 12.5,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Foreground = ThemeText
-            });
-
-            row.Child = stack;
-            row.MouseEnter += (_, _) => row.Background = ThemeHover;
-            row.MouseLeave += (_, _) => row.Background = Brushes.Transparent;
-
-            var entryId = item.EntryId;
-            row.MouseLeftButtonUp += (_, e) =>
-            {
-                e.Handled = true;
-                CloseNotificationLog();
-                SelectEntryById(entryId, store);
-            };
-
-            root.Children.Add(row);
-        }
-
-        var surface = new Border
-        {
-            Background = ThemeSurface,
-            BorderBrush = ThemeBorder,
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(5),
-            Child = new ScrollViewer
-            {
-                MaxHeight = 380,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Content = root
-            }
-        };
-
-        _notifyPopup = new Popup
-        {
-            PlacementTarget = (FrameworkElement?)_notifyButton ?? (FrameworkElement?)_list ?? _window!,
-            Placement = PlacementMode.Top,
-            VerticalOffset = -6,
-            StaysOpen = true,
-            AllowsTransparency = true,
-            Child = surface
-        };
-
-        _notifyPopup.IsOpen = true;
-    }
-
-    /// <summary>通知面板的"今日 / 全部"切换 chip。</summary>
-    private static UIElement ScopeChip(string label, bool active, Action onClick)
-    {
-        var chip = new Border
-        {
-            Padding = new Thickness(10, 4, 10, 4),
-            Margin = new Thickness(0, 0, 6, 0),
-            CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(1),
-            BorderBrush = active ? _accentBrush : Brushes.Transparent,
-            Background = active ? ThemeSelected : Brushes.Transparent,
-            Cursor = Cursors.Hand,
-            Child = new TextBlock
-            {
-                Text = label,
-                FontSize = 12,
-                FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
-                Foreground = active ? _accentBrush : ThemeText
-            }
-        };
-
-        chip.MouseLeftButtonUp += (_, e) =>
-        {
-            e.Handled = true;
-            onClick();
-        };
-
-        return chip;
-    }
-
-    private static void CloseNotificationLog()
-    {
-        if (_notifyPopup is not null)
-        {
-            _notifyPopup.IsOpen = false;
-        }
-
-        _notifyPopup = null;
-    }
-
     /// <summary>选中指定条目；当前筛选看不到它时先清空筛选再选中。</summary>
     private static void SelectEntryById(long entryId, ClipboardStore store)
     {
@@ -2323,7 +2428,8 @@ internal static class ClipboardPanel
             return;
         }
 
-        _markFilter = MarkFilter.None;
+        _space = PanelSpace.History;
+        _browsing = false;
         _typeFilter = ClipType.All;
         _timeFilterFrom = null;
         _timeFilterTo = null;
@@ -2352,42 +2458,6 @@ internal static class ClipboardPanel
         }
 
         return false;
-    }
-
-    /// <summary>
-    /// 待办的小方框：**可点击**，但热区只包住字形本身（比整行小得多，不会误触）。
-    /// 点击 = 归档（打勾），再点 = 取消归档 —— 与用户确认的"打勾等于自动归档"一致。
-    /// </summary>
-    private static UIElement MakeTodoBox(ClipboardIndexEntry entry, ClipboardStore store)
-    {
-        var box = new Border
-        {
-            Padding = new Thickness(1, 0, 4, 0), // 热区只比字形大一点点
-            Margin = new Thickness(0),
-            CornerRadius = new CornerRadius(4),
-            Background = Brushes.Transparent,
-            Cursor = Cursors.Hand,
-            VerticalAlignment = VerticalAlignment.Top,
-            Child = new TextBlock
-            {
-                Text = entry.IsTodoArchived ? "✓" : "☐",
-                FontSize = 13,
-                Foreground = _accentBrush
-            }
-        };
-
-        box.MouseEnter += (_, _) => box.Background = ThemeHover;
-        box.MouseLeave += (_, _) => box.Background = Brushes.Transparent;
-        box.MouseLeftButtonUp += (_, e) =>
-        {
-            e.Handled = true; // 关键：不让点击冒泡成"选中/粘贴"
-            _justArchivedId = entry.Id;
-            store.ToggleTodoArchive(entry.Id);
-            ClipboardHistoryPlugin.Reminders?.Arm();
-            Refresh(store);
-        };
-
-        return box;
     }
 
     private static void UpdateWatermark()
@@ -2683,19 +2753,7 @@ internal static class ClipboardPanel
         });
     }
 
-    private static void TogglePin(ClipboardStore store)
-    {
-        if (_list?.SelectedItem is not ListBoxItem { Tag: ClipboardIndexEntry entry })
-        {
-            return;
-        }
-
-        var pinned = store.TogglePin(entry.Id);
-        ClipboardListener.Log("entry " + entry.Id + " pinned=" + pinned, LogLevel.Debug);
-        Refresh(store);
-    }
-
-    /// <summary>Ctrl+F：切换收藏。收藏条目永不淘汰、随快照永久保留。</summary>
+    /// <summary>Ctrl+F：切换收藏。收藏是唯一标记：永不淘汰、随快照永久保留。</summary>
     private static void ToggleFavorite(ClipboardStore store)
     {
         if (_list?.SelectedItem is not ListBoxItem { Tag: ClipboardIndexEntry entry })
@@ -2705,142 +2763,309 @@ internal static class ClipboardPanel
 
         var favorite = store.ToggleFavorite(entry.Id);
         ClipboardListener.Log("entry " + entry.Id + " favorite=" + favorite, LogLevel.Debug);
+        RebuildChips(store, GetAccentColor());
         Refresh(store);
     }
 
-    private static void DeleteSelected(ClipboardStore store)
+    /// <summary>Ctrl+Q：把选中条目加入粘贴队列。留在面板里，方便连续挑几条。</summary>
+    private static void EnqueueSelected(ClipboardStore store)
     {
         if (_list?.SelectedItem is not ListBoxItem { Tag: ClipboardIndexEntry entry })
+        {
+            return;
+        }
+
+        var item = ClipboardPasteQueue.FromEntry(entry, store);
+        if (item is null)
+        {
+            if (_hint is not null)
+            {
+                _hint.Text = "这条内容已不可用（图片缓存被清理，或正文已被淘汰）";
+            }
+
+            return;
+        }
+
+        var added = ClipboardPasteQueue.Enqueue(item);
+        RebuildChips(store, GetAccentColor());
+        Refresh(store);
+
+        if (_hint is not null)
+        {
+            _hint.Text = added
+                ? "已加入队列（共 " + ClipboardPasteQueue.Count + " 条）· 按 → 切到队列取用"
+                : "队列里已有相同内容";
+        }
+    }
+
+    /// <summary>Del / Ctrl+Delete：历史空间删除条目，队列空间移出队列。</summary>
+    private static void DeleteSelected(ClipboardStore store)
+    {
+        if (_list?.SelectedItem is not ListBoxItem item)
+        {
+            return;
+        }
+
+        if (item.Tag is ClipboardQueueItem queueItem)
+        {
+            ClipboardPasteQueue.Remove(queueItem);
+            RebuildChips(store, GetAccentColor());
+            Refresh(store);
+            return;
+        }
+
+        if (item.Tag is not ClipboardIndexEntry entry)
         {
             return;
         }
 
         _ = store.Remove(entry.Id);
         ClipboardListener.Log("entry " + entry.Id + " removed from history", LogLevel.Debug);
+        RebuildChips(store, GetAccentColor());
         Refresh(store);
     }
 
-    // ---- 待办 / 置顶时限 / 提醒 ----
-
-    /// <summary>Ctrl+T：标记/取消待办（默认永久置顶，且豁免淘汰）。</summary>
-    private static void ToggleTodo(ClipboardStore store)
+    /// <summary>Enter：队列空间取出选中条目，历史/收藏空间粘贴选中条目。</summary>
+    private static void PasteSelected(ClipboardStore store)
     {
-        if (_list?.SelectedItem is not ListBoxItem { Tag: ClipboardIndexEntry entry })
+        if (_space == PanelSpace.Queue)
         {
+            if (_list?.SelectedItem is ListBoxItem { Tag: ClipboardQueueItem item })
+            {
+                PasteQueueItem(item, store);
+            }
+
             return;
         }
 
-        var todo = store.ToggleTodo(entry.Id);
-        ClipboardListener.Log("entry " + entry.Id + " todo=" + todo, LogLevel.Debug);
-        ClipboardHistoryPlugin.Reminders?.Arm();
-        Refresh(store);
-    }
-
-    /// <summary>打开时间选择器（置顶时限 / 提醒时间），锚定在该条目行上。</summary>
-    private static void OpenWhenPicker(ClipboardIndexEntry entry, ClipboardStore store, bool reminder)
-    {
-        FrameworkElement anchor = (FrameworkElement?)_list ?? _window!;
-        foreach (var row in Rows)
-        {
-            if (row.Entry.Id == entry.Id)
-            {
-                anchor = row.Container;
-                break;
-            }
-        }
-
-        var current = reminder ? entry.RemindAt : entry.PinnedUntil;
-
-        // 置顶场景补一个"永久"选项：否则空值只能表示"清除"，没有表达"永久置顶"的方式
-        // （用 DateTime.MaxValue 作哨兵，与"清除 = null"区分开）
-        var extras = reminder
-            ? null
-            : new (string, Func<DateTime?>)[]
-            {
-                ("永久置顶（无期限）", () => DateTime.MaxValue)
-            };
-
-        ClipboardWhenPicker.Open(
-            anchor,
-            reminder ? "什么时候提醒？" : "置顶到什么时候？",
-            reminder ? "取消提醒" : "取消置顶",
-            current,
-            value =>
-            {
-                if (reminder)
-                {
-                    ApplyReminder(store, entry, value);
-                }
-                else if (value is null)
-                {
-                    ApplyUnpin(store, entry);
-                }
-                else
-                {
-                    ApplyPin(store, entry, value == DateTime.MaxValue ? null : value);
-                }
-            },
-            extras);
-    }
-
-    private static void ApplyPin(ClipboardStore store, ClipboardIndexEntry entry, DateTime? until)
-    {
-        store.SetPin(entry.Id, until);
-        ClipboardHistoryPlugin.Reminders?.Arm();
-        Refresh(store);
-    }
-
-    private static void ApplyUnpin(ClipboardStore store, ClipboardIndexEntry entry)
-    {
-        store.ClearPin(entry.Id);
-        ClipboardHistoryPlugin.Reminders?.Arm();
-        Refresh(store);
-    }
-
-    private static void ApplyReminder(ClipboardStore store, ClipboardIndexEntry entry, DateTime? at)
-    {
-        store.SetReminder(entry.Id, at);
-        ClipboardHistoryPlugin.Reminders?.Arm();
-        Refresh(store);
+        CopySelected(store);
     }
 
     /// <summary>
-    /// 待办排序（设置"按紧急度排序"开启时）：有提醒的按时间升序 ——
-    /// 越临近越靠上、已错过的排最顶；无提醒的按加入时间倒序排在其后。
+    /// 把队列里的一条写进剪贴板并从队列移除，然后关闭面板、还原焦点。
+    /// 只写一次剪贴板，不自动连发 Ctrl+V —— 原因见 ClipboardPasteQueue 的类注释。
     /// </summary>
-    private static void SortTodos(List<ClipboardIndexEntry> todos)
+    private static void PasteQueueItem(ClipboardQueueItem item, ClipboardStore store)
     {
-        if (!ClipboardSettings.Current.SortTodosByDue)
+        if (_copyBusy)
         {
-            todos.Sort((a, b) => b.CreatedAt.CompareTo(a.CreatedAt));
             return;
         }
 
-        todos.Sort((a, b) =>
+        void Finish(string? failure)
         {
-            var left = a.RemindAt;
-            var right = b.RemindAt;
-            if (left is not null && right is not null)
+            if (failure is not null)
             {
-                return left.Value.CompareTo(right.Value);
+                if (_hint is not null)
+                {
+                    _hint.Text = failure;
+                }
+
+                return;
             }
 
-            if (left is not null)
+            ClipboardPasteQueue.Remove(item);
+            RebuildChips(store, GetAccentColor());
+            _window?.Close();
+            ReturnFocusToPreviousWindow();
+        }
+
+        if (item.Kind == ClipboardQueueKind.Image)
+        {
+            if (string.IsNullOrEmpty(item.ImagePath) || !File.Exists(item.ImagePath))
             {
-                return -1;
+                Finish("图片文件已丢失，无法写回");
+                return;
             }
 
-            if (right is not null)
+            _copyBusy = true;
+            var path = item.ImagePath;
+            Task.Run(() => ClipboardImageCache.LoadDibForPaste(path))
+                .ContinueWith(
+                    t =>
+                    {
+                        _copyBusy = false;
+                        var dib = t.Result;
+                        if (dib is null)
+                        {
+                            Finish("图片文件已丢失，无法写回");
+                            return;
+                        }
+
+                        Finish(ClipboardWriter.SetDib(dib) ? null : "写回剪贴板失败，请再试一次");
+                    },
+                    TaskScheduler.FromCurrentSynchronizationContext());
+            return;
+        }
+
+        if (item.Kind == ClipboardQueueKind.File)
+        {
+            var paths = (item.Text ?? string.Empty).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            if (ClipboardWriter.SetFiles(paths, out var fileIssue))
             {
-                return 1;
+                ClipboardListener.Log("queued files copied back: " + paths.Length + " path(s)", LogLevel.Info);
+                Finish(null);
+            }
+            else
+            {
+                Finish(fileIssue ?? "写回文件列表失败");
             }
 
-            return b.CreatedAt.CompareTo(a.CreatedAt);
-        });
+            return;
+        }
+
+        if (string.IsNullOrEmpty(item.Text))
+        {
+            Finish("该条内容为空");
+            return;
+        }
+
+        _copyBusy = true;
+        var text = item.Text;
+        Task.Run(() =>
+            {
+                ClipboardWriter.SetText(text, out var issue);
+                return issue; // null = 写入成功
+            })
+            .ContinueWith(
+                t =>
+                {
+                    _copyBusy = false;
+                    Finish(t.Result);
+                },
+                TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    /// <summary>按住空格：把当前选中条目的完整内容弹出来看，松开即关。</summary>
+    private static void ShowQuickLook(ClipboardStore store)
+    {
+        if (_list?.SelectedItem is not ListBoxItem { Tag: ClipboardIndexEntry entry } item)
+        {
+            return;
+        }
+
+        // 顺序要紧：ShowFlyout 内部先 CloseFlyout（会把 _quickLook 复位），所以之后才置位
+        ShowFlyout(item, entry, store);
+        _quickLook = _flyout is not null;
     }
 
     /// <summary>
-    /// 右键菜单：鼠标路径的完整操作入口（与快捷键等价）。
+    /// Ctrl+N：新建一条常驻收藏。为什么需要它：常用话术、命令片段、地址
+    /// 并不是"复制过的东西"，只允许收藏已经复制过的内容，这个橱窗会一直缺东西。
+    /// </summary>
+    private static void OpenNewEntryPopup(ClipboardStore store)
+    {
+        CloseNewEntryPopup();
+
+        var box = new TextBox
+        {
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 96,
+            MaxHeight = 220,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            FontSize = 12.5,
+            Padding = new Thickness(6),
+            Background = _themeSurface ?? SystemColors.WindowBrush,
+            Foreground = _themeText ?? SystemColors.ControlTextBrush,
+            BorderThickness = new Thickness(0)
+        };
+
+        var tip = new TextBlock
+        {
+            Text = "Ctrl+Enter 保存 · Esc 取消",
+            FontSize = 11,
+            Opacity = 0.55,
+            Margin = new Thickness(0, 6, 0, 0),
+            Cursor = Cursors.Hand,
+            Foreground = _themeText ?? SystemColors.ControlTextBrush
+        };
+
+        var stack = new StackPanel { Width = 420 };
+        stack.Children.Add(new TextBlock
+        {
+            Text = "新建收藏",
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 6),
+            Foreground = _themeText ?? SystemColors.ControlTextBrush
+        });
+        stack.Children.Add(box);
+        stack.Children.Add(tip);
+
+        var host = new Border
+        {
+            Background = _themeSurface ?? SystemColors.WindowBrush,
+            BorderBrush = _themeBorderBrush ?? SystemColors.ControlDarkBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10),
+            Child = stack
+        };
+
+        _newEntryPopup = new Popup
+        {
+            PlacementTarget = _search ?? (FrameworkElement)_window!,
+            Placement = PlacementMode.Bottom,
+            VerticalOffset = 6,
+            StaysOpen = true,
+            AllowsTransparency = true,
+            Child = host
+        };
+
+        void Save()
+        {
+            var text = box.Text.Trim();
+            if (text.Length == 0)
+            {
+                CloseNewEntryPopup();
+                return;
+            }
+
+            var id = store.AddFavorite(text, "手动新建");
+            CloseNewEntryPopup();
+            RebuildChips(store, GetAccentColor());
+            Refresh(store);
+            SelectEntryById(id, store);
+
+            if (_hint is not null)
+            {
+                _hint.Text = "已加入收藏";
+            }
+        }
+
+        box.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+            {
+                Save();
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape)
+            {
+                CloseNewEntryPopup();
+                e.Handled = true;
+            }
+        };
+
+        tip.MouseLeftButtonUp += (_, _) => Save();
+
+        _newEntryPopup.IsOpen = true;
+        box.Focus();
+    }
+
+    private static void CloseNewEntryPopup()
+    {
+        if (_newEntryPopup is not null)
+        {
+            _newEntryPopup.IsOpen = false;
+        }
+
+        _newEntryPopup = null;
+    }
+
+    /// <summary>
+    /// 右键菜单：鼠标路径的操作入口（与快捷键等价）。
     /// 注意 ContextMenu 是独立视觉树，主题画刷要在菜单自己的资源里再注册一份。
     /// </summary>
     private static ContextMenu BuildRowMenu(ClipboardIndexEntry entry, ClipboardStore store)
@@ -2859,48 +3084,28 @@ internal static class ClipboardPanel
         menu.Items.Add(NewMenuItem(entry.IsFavorite ? "取消收藏" : "收藏", () =>
         {
             store.ToggleFavorite(entry.Id);
+            RebuildChips(store, GetAccentColor());
             Refresh(store);
         }));
 
-        menu.Items.Add(NewMenuItem(entry.IsTodo ? "取消待办" : "标记待办", () =>
+        menu.Items.Add(NewMenuItem("加入队列", () =>
         {
-            store.ToggleTodo(entry.Id);
-            ClipboardHistoryPlugin.Reminders?.Arm();
-            Refresh(store);
-        }));
-
-        if (entry.IsTodo)
-        {
-            // 归档 ≠ 删除：归档只是从"进行中"收起，内容与记录保留，可随时取消归档
-            menu.Items.Add(NewMenuItem(entry.IsTodoArchived ? "取消归档" : "归档（完成）", () =>
+            var item = ClipboardPasteQueue.FromEntry(entry, store);
+            if (item is null)
             {
-                store.ToggleTodoArchive(entry.Id);
-                ClipboardHistoryPlugin.Reminders?.Arm();
-                Refresh(store);
-            }));
-        }
+                return;
+            }
 
-        // 置顶与提醒共用一个自绘时间选择器（菜单三级子菜单在鼠标移出二级项时会收起，点不到）
-        menu.Items.Add(NewMenuItem(entry.IsPinned ? "修改置顶时限…" : "置顶…", () =>
-            OpenWhenPicker(entry, store, reminder: false)));
-
-        if (entry.IsPinned)
-        {
-            menu.Items.Add(NewMenuItem("取消置顶", () => ApplyUnpin(store, entry)));
-        }
-
-        menu.Items.Add(NewMenuItem(entry.RemindAt is null ? "设置提醒…" : "修改提醒时间…", () =>
-            OpenWhenPicker(entry, store, reminder: true)));
-
-        if (entry.RemindAt is not null)
-        {
-            menu.Items.Add(NewMenuItem("取消提醒", () => ApplyReminder(store, entry, null)));
-        }
+            ClipboardPasteQueue.Enqueue(item);
+            RebuildChips(store, GetAccentColor());
+            Refresh(store);
+        }));
 
         menu.Items.Add(new Separator());
         menu.Items.Add(NewMenuItem("删除", () =>
         {
             _ = store.Remove(entry.Id);
+            RebuildChips(store, GetAccentColor());
             Refresh(store);
         }));
 
@@ -2949,34 +3154,13 @@ internal static class ClipboardPanel
         }
     }
 
-    /// <summary>提醒/到期导致数据变化时刷新已打开的面板，并同步"通知 (N)"计数。</summary>
+    /// <summary>数据在别处发生变化（另一个进程写盘、宿主调用）时刷新已打开的面板。</summary>
     internal static void NotifyStoreChanged(ClipboardStore store)
     {
-        if (_notifyButton is not null)
-        {
-            _notifyButton.Content = "通知 (今日 " + ClipboardNotificationLog.TodayCount
-                + " / 共 " + ClipboardNotificationLog.Count + ")";
-        }
-
         if (_list is not null && _window is { IsVisible: true })
         {
             Refresh(store);
         }
-    }
-
-    /// <summary>自检用：库里被标记（收藏或待办）的条目数。</summary>
-    private static int CountMarked(ClipboardStore store)
-    {
-        var count = 0;
-        foreach (var entry in store.Snapshot())
-        {
-            if (entry.IsFavorite || entry.IsTodo)
-            {
-                count++;
-            }
-        }
-
-        return count;
     }
 
     private static bool PassesTypeFilter(ClipboardIndexEntry entry)
@@ -3053,22 +3237,6 @@ internal static class ClipboardPanel
         if (ClipboardSettings.Current.ShowSourceProcess && !string.IsNullOrEmpty(entry.SourceProcess))
         {
             parts.Add(entry.SourceProcess!);
-        }
-
-        if (entry.IsTodo)
-        {
-            parts.Add("待办");
-        }
-        else if (entry.IsPinned)
-        {
-            parts.Add(entry.PinnedUntil is { } pinUntil
-                ? "置顶至 " + pinUntil.ToString("MM-dd HH:mm")
-                : "已固定");
-        }
-
-        if (entry.RemindAt is { } remindAt)
-        {
-            parts.Add("提醒 " + remindAt.ToString("MM-dd HH:mm"));
         }
 
         return string.Join("  ·  ", parts);

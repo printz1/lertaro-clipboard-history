@@ -1,108 +1,121 @@
 using System.IO;
 using Lertaro.Plugins.ClipboardHistory;
 
-// 持久化回路探针：Add 文本×2 → AddImage → Persist → LoadOrCreate → 校验
-// 只输出 ASCII，结果写 stdout，由外层重定向到文件。
+// v0.14.0 回归探针。
+//
+// 覆盖范围：
+//   1) 存储回路：文本 / 图片 / 文件 三类负载的落盘与恢复
+//   2) 收藏：唯一标记、淘汰豁免、独立落盘、Ctrl+N 新建（AddFavorite）
+//   3) 检索：多关键词 AND（这是 v0.13 的真 bug，不是缺失功能）、全文兜底、
+//            模糊只在单关键词时兜底、from: 来源筛选
+//   4) 高亮：FirstMatchIndex 定位到最早命中
+//   5) 队列：FIFO / LIFO / 去重 / 容量淘汰 / 移除 / 清空 / 条目转换
+//   6) 旧数据兼容：老 JSON 里的 X/TD/AR/AA/PU/RA 字段不报错，X 并入 F
+//
+// 只输出 ASCII（终端是 GBK，中文经管道会乱码）；中文测试数据一律用码点转义。
 
-var dir = Path.Combine(Path.GetTempPath(), "store-probe-" + Guid.NewGuid().ToString("N")[..8]);
-Directory.CreateDirectory(dir);
-var historyPath = Path.Combine(dir, "history.json");
+var failures = 0;
+var passes = 0;
 
-Console.WriteLine("== phase 1: populate ==");
+void Check(string name, bool ok)
+{
+    if (ok)
+    {
+        passes++;
+        Console.WriteLine("  PASS  " + name);
+    }
+    else
+    {
+        failures++;
+        Console.WriteLine("  FAIL  " + name);
+    }
+}
+
+var root = Path.Combine(Path.GetTempPath(), "cb-probe-" + Guid.NewGuid().ToString("N")[..8]);
+Directory.CreateDirectory(root);
+
+// ---------------------------------------------------------------- 1. 存储回路
+Console.WriteLine("[1] store round trip");
+
+var historyPath = Path.Combine(root, "history.json");
+var marksPath = Path.Combine(root, "marks.json");
+
 var store = new ClipboardStore(5000, TimeSpan.FromDays(30));
-Console.WriteLine("add alpha  -> " + store.Add("alpha test content", "procA"));
-Console.WriteLine("add beta   -> " + store.Add("beta test content", "procB"));
+Check("add text returns true", store.Add("alpha test content", "procA"));
+Check("add text 2 returns true", store.Add("beta test content", "procB"));
+Check("duplicate add returns false", !store.Add("alpha test content", "procA"));
+Check("duplicate merged (count=2)", store.Count == 2);
 
-var imgPath = Path.Combine(dir, "img.png");
-File.WriteAllText(imgPath, "fake-png");
-Console.WriteLine("add image  -> " + store.AddImage(imgPath, 0xDEADBEEFUL, 100, 50, 123, "procC"));
+var imgPath = Path.Combine(root, "img.png");
+await File.WriteAllTextAsync(imgPath, "fake-png");
+Check(
+    "add image returns true",
+    store.AddImage(imgPath, 0xDEADBEEFUL, 100, 50, 123, "procC"));
 
 var fileList = "C:\\probe\\a.txt\nC:\\probe\\b.txt";
-Console.WriteLine("add files  -> " + store.AddFiles(fileList, ClipboardIndexEntry.HashOf(fileList), 2, "procD"));
+Check(
+    "add files returns true",
+    store.AddFiles(fileList, ClipboardIndexEntry.HashOf(fileList), 2, "procD"));
 
-Console.WriteLine("count=" + store.Count + " dirty=" + store.Dirty);
+Check("count=4", store.Count == 4);
+Check("dirty flag set", store.Dirty);
 
-// 收藏：切换 + 淘汰豁免（收藏项在容量超限时也不能被淘汰）
-var favId = 0L;
-foreach (var e in store.Snapshot())
-{
-    if (e.Kind == ClipboardEntryKind.Text && e.Preview.Contains("beta", StringComparison.Ordinal))
-    {
-        favId = e.Id;
-        break;
-    }
-}
-
-Console.WriteLine("favorite target id=" + favId + " -> " + store.ToggleFavorite(favId));
-var favCount = 0;
-foreach (var e in store.Snapshot())
-{
-    if (e.IsFavorite)
-    {
-        favCount++;
-    }
-}
-Console.WriteLine("favorites=" + favCount);
-
-Console.WriteLine("== phase 2: persist ==");
-var marksPath = Path.Combine(Path.GetDirectoryName(historyPath)!, "marks.json");
 store.Persist(historyPath, marksPath);
-var json = File.ReadAllText(historyPath);
-Console.WriteLine("json len=" + json.Length);
-Console.WriteLine("K0(text)=" + CountOccurrences(json, "\"K\":0") + " K1(image)=" + CountOccurrences(json, "\"K\":1"));
+Check("history.json written", File.Exists(historyPath));
+Check("marks.json written", File.Exists(marksPath));
 
-Console.WriteLine("== phase 3: restore ==");
-var store2 = ClipboardStore.LoadOrCreate(5000, TimeSpan.FromDays(30), historyPath, marksPath, loadHistory: true);
-Console.WriteLine("restored count=" + store2.Count);
+var restored = ClipboardStore.LoadOrCreate(5000, TimeSpan.FromDays(30), historyPath, marksPath, loadHistory: true);
+Check("restore count=4", restored.Count == 4);
 
 var textOk = 0;
-var imageOk = 0;
-foreach (var entry in store2.Snapshot())
+var payloadOk = 0;
+foreach (var entry in restored.Snapshot())
 {
     if (entry.Kind == ClipboardEntryKind.Text)
     {
-        var text = store2.TryGetText(entry.Id);
-        Console.WriteLine("  text id=" + entry.Id + " fav=" + entry.IsFavorite + " preview=" + entry.Preview + " payload=" + (string.IsNullOrEmpty(text) ? "MISSING" : "ok"));
-        if (!string.IsNullOrEmpty(text))
+        if (!string.IsNullOrEmpty(restored.TryGetText(entry.Id)))
         {
             textOk++;
         }
     }
     else if (entry.Kind == ClipboardEntryKind.File)
     {
-        var payload = store2.TryGetText(entry.Id);
-        Console.WriteLine("  file id=" + entry.Id + " fav=" + entry.IsFavorite + " preview=" + entry.Preview + " payload=" + (string.IsNullOrEmpty(payload) ? "MISSING" : "ok"));
-        if (!string.IsNullOrEmpty(payload))
+        if (!string.IsNullOrEmpty(restored.TryGetText(entry.Id)))
         {
-            imageOk++; // 复用计数：文件+图片都需各就各位
+            payloadOk++;
         }
     }
-    else
+    else if (!string.IsNullOrEmpty(restored.TryGetImagePath(entry.Id)))
     {
-        var img = store2.TryGetImagePath(entry.Id);
-        Console.WriteLine("  image id=" + entry.Id + " fav=" + entry.IsFavorite + " path=" + (string.IsNullOrEmpty(img) ? "MISSING" : "ok"));
-        if (!string.IsNullOrEmpty(img))
-        {
-            imageOk++;
-        }
+        payloadOk++;
     }
 }
 
-var restoredFav = 0;
-var restoredFavIsBeta = false;
-foreach (var e in store2.Snapshot())
-{
-    if (e.IsFavorite)
-    {
-        restoredFav++;
-        restoredFavIsBeta = e.Preview.Contains("beta", StringComparison.Ordinal);
-    }
-}
+Check("2 text payloads restored", textOk == 2);
+Check("image+file payloads restored", payloadOk == 2);
 
-Console.WriteLine("restored favorites=" + restoredFav + " isBeta=" + restoredFavIsBeta);
-Console.WriteLine(restoredFav == 1 && restoredFavIsBeta ? "FAVORITE PERSIST = PASS" : "FAVORITE PERSIST = FAIL");
+// ---------------------------------------------------------------- 2. 收藏
+Console.WriteLine("[2] favorite");
 
-// 淘汰豁免：容量 3 的 store，收藏最旧的一条后继续塞 10 条，收藏项必须仍在
+var favTarget = restored.Snapshot().First(e => e.Kind == ClipboardEntryKind.Text && e.Preview.Contains("beta", StringComparison.Ordinal));
+Check("toggle favorite on", restored.ToggleFavorite(favTarget.Id));
+var favEntry = restored.Snapshot().First(e => e.Id == favTarget.Id);
+Check("favorite flag set", favEntry.IsFavorite);
+Check("favorite count = 1", restored.FavoriteCount == 1);
+Check("subtitle marks favorite", favEntry.Subtitle.Contains("favor", StringComparison.OrdinalIgnoreCase)
+    || favEntry.Subtitle.Contains("\u5DF2\u6536\u85CF", StringComparison.Ordinal));
+
+restored.Persist(historyPath, marksPath);
+var historyJson = await File.ReadAllTextAsync(historyPath);
+var marksJson = await File.ReadAllTextAsync(marksPath);
+Check("favorite content lives in marks.json", marksJson.Contains("beta test content", StringComparison.Ordinal));
+Check("favorite content absent from history.json", !historyJson.Contains("beta test content", StringComparison.Ordinal));
+
+var restored2 = ClipboardStore.LoadOrCreate(5000, TimeSpan.FromDays(30), historyPath, marksPath, loadHistory: true);
+Check("favorite survives restart", restored2.Snapshot().Any(e => e.IsFavorite && e.Preview.Contains("beta", StringComparison.Ordinal)));
+Check("favorite count restored", restored2.FavoriteCount == 1);
+
+// 淘汰豁免：容量 3，收藏最旧一条后继续塞 10 条
 var tiny = new ClipboardStore(3, TimeSpan.FromDays(30));
 tiny.Add("keep-me-favorite", "probe");
 var tinyFavId = tiny.Snapshot()[0].Id;
@@ -112,146 +125,225 @@ for (var i = 0; i < 10; i++)
     tiny.Add("filler-" + i, "probe");
 }
 
-var favoriteKept = false;
-foreach (var e in tiny.Snapshot())
-{
-    if (e.Id == tinyFavId && e.IsFavorite)
-    {
-        favoriteKept = true;
-    }
-}
+var favoriteKept = tiny.Snapshot().Any(e => e.Id == tinyFavId && e.IsFavorite);
+Check("capacity 3 respected", tiny.Count == 3);
+Check("favorite exempt from trim", favoriteKept);
 
-Console.WriteLine("trim exemption: count=" + tiny.Count + " favoriteKept=" + favoriteKept);
-Console.WriteLine(tiny.Count == 3 && favoriteKept ? "FAVORITE TRIM EXEMPTION = PASS" : "FAVORITE TRIM EXEMPTION = FAIL");
-
-// 保留天数 0 = 不限时：TimeSpan.Zero 必须被归一化为"永不过期"，否则会被当成"全部立即过期"清空
+// 保留天数 0 = 不限时
 var noExpiry = new ClipboardStore(100, TimeSpan.Zero);
 for (var i = 0; i < 5; i++)
 {
     noExpiry.Add("keep-" + i, "probe");
 }
 
-Console.WriteLine("zero retention: count=" + noExpiry.Count);
-Console.WriteLine(noExpiry.Count == 5 ? "ZERO RETENTION UNLIMITED = PASS" : "ZERO RETENTION UNLIMITED = FAIL");
+Check("retention 0 = unlimited", noExpiry.Count == 5);
 
-// ---- 待办 / 置顶时限 / 提醒 ----
-var plan = new ClipboardStore(100, TimeSpan.FromDays(30));
-plan.Add("todo-item", "probe");
-var planId = plan.Snapshot()[0].Id;
-Console.WriteLine("toggle todo -> " + plan.ToggleTodo(planId));
-var planEntry = plan.Snapshot().First(e => e.Id == planId);
-Console.WriteLine("todo state: pinned=" + planEntry.IsPinned + " until=" + (planEntry.PinnedUntil is null ? "none" : "set"));
+// Ctrl+N：新建常驻条目
+var newEntry = new ClipboardStore(100, TimeSpan.FromDays(30));
+var newId = newEntry.AddFavorite("standalone favorite", "panel");
+Check("AddFavorite returns id", newId > 0);
+var added = newEntry.Snapshot().First(e => e.Id == newId);
+Check("AddFavorite marks favorite", added.IsFavorite);
+Check("AddFavorite is marks-only", added.MarksOnly);
+Check("AddFavorite content retrievable", newEntry.TryGetText(newId) == "standalone favorite");
+Check("AddFavorite blank rejected", newEntry.AddFavorite("   ", "panel") == 0);
 
-// 提醒：设为过去时刻，CollectDue 应立即消费并清空 RemindAt
-plan.SetReminder(planId, DateTime.Now.AddSeconds(-1));
-var due = new List<ClipboardDueEvent>();
-var changed = plan.CollectDue(DateTime.Now, due);
-var after = plan.Snapshot().First(e => e.Id == planId);
-Console.WriteLine("collect: changed=" + changed + " events=" + due.Count + " remindCleared=" + (after.RemindAt is null));
-Console.WriteLine(changed && due.Count == 1 && due[0].Kind == ClipboardDueKind.Remind && after.RemindAt is null
-    ? "TODO REMINDER = PASS"
-    : "TODO REMINDER = FAIL");
+// 取消收藏后，只存在于收藏存储的条目应被释放
+newEntry.ToggleFavorite(newId);
+Check("marks-only entry released on unfavorite", newEntry.Count == 0);
 
-// 置顶到期：同样一次性消费并取消置顶
-plan.SetPin(planId, DateTime.Now.AddSeconds(-1));
-var due2 = new List<ClipboardDueEvent>();
-plan.CollectDue(DateTime.Now, due2);
-var after2 = plan.Snapshot().First(e => e.Id == planId);
-Console.WriteLine("pin expire: events=" + due2.Count + " pinned=" + after2.IsPinned);
-Console.WriteLine(due2.Count == 1 && due2[0].Kind == ClipboardDueKind.PinExpired && !after2.IsPinned
-    ? "PIN EXPIRY = PASS"
-    : "PIN EXPIRY = FAIL");
+// 内容已存在于历史：AddFavorite 不新建，只把它转为收藏
+var dupStore = new ClipboardStore(100, TimeSpan.FromDays(30));
+dupStore.Add("already in history", "procX");
+var dupCountBefore = dupStore.Count;
+var dupId = dupStore.AddFavorite("already in history", "panel");
+Check("AddFavorite dedupes to existing", dupStore.Count == dupCountBefore);
+Check("AddFavorite promoted existing", dupStore.Snapshot().First(e => e.Id == dupId).IsFavorite);
+Check("favorite count after promote = 1", dupStore.FavoriteCount == 1);
 
-// 待办豁免淘汰：容量 3 的库里塞 9 条，待办项必须仍在
-var todoTrim = new ClipboardStore(3, TimeSpan.FromDays(30));
-todoTrim.Add("todo-keep", "probe");
-var todoId = todoTrim.Snapshot()[0].Id;
-todoTrim.ToggleTodo(todoId);
-for (var i = 0; i < 8; i++)
+// ---------------------------------------------------------------- 3. 检索
+Console.WriteLine("[3] search");
+
+// 回归核心：v0.13 把 token 拼回整串再做 Contains，"合同 2026" 搜不到 "2026年合同条款"
+var cn = new ClipboardStore(100, TimeSpan.FromDays(30));
+const string contractLine = "2026\u5E74\u5408\u540C\u6761\u6B3E";   // 2026年合同条款
+cn.Add(contractLine, "Word");
+cn.Add("unrelated invoice text", "Excel");
+
+var multiHit = cn.Search("2026 \u5408\u540C", 10);                  // "2026 合同"
+Check("multi-keyword AND finds reordered text", multiHit.Count == 1);
+Check("multi-keyword AND excludes others", multiHit.Count == 1 && multiHit[0].Preview.Contains("2026", StringComparison.Ordinal));
+
+var negHit = cn.Search("2026 \u53D1\u7968", 10);                    // "2026 发票" 不该命中合同
+Check("multi-keyword AND rejects partial match", negHit.Count == 0);
+
+var singleHit = cn.Search("\u5408\u540C", 10);
+Check("single keyword still works", singleHit.Count == 1);
+
+// 全文兜底：关键词落在索引窗口（600 字符）之外
+var deep = new ClipboardStore(100, TimeSpan.FromDays(30));
+var padding = new string('x', 1500);
+deep.Add(padding + "TAILNEEDLE", "Notepad");
+var deepHit = deep.Search("tailneedle", 10);
+Check("full-text probe beyond index window", deepHit.Count == 1);
+
+// 索引窗口内正常命中，不应走全文探测
+var shallow = new ClipboardStore(100, TimeSpan.FromDays(30));
+shallow.Add("HEADNEEDLE then padding " + padding, "Notepad");
+Check("index-window hit works", shallow.Search("headneedle", 10).Count == 1);
+
+// 模糊兜底只在单关键词时启用：多关键词必须精确收窄
+var fuzzyNoise = 0;
+var fuzzy = new ClipboardStore(100, TimeSpan.FromDays(30));
+fuzzy.Add("zzz qqq", "probe");
+fuzzy.Search("aaa bbb", 10, (_, _) =>
 {
-    todoTrim.Add("filler2-" + i, "probe");
+    fuzzyNoise++;
+    return true;
+});
+
+Check("fuzzy skipped for multi-keyword", fuzzyNoise == 0);
+
+var fuzzyUsed = 0;
+fuzzy.Search("aaa", 10, (_, _) =>
+{
+    fuzzyUsed++;
+    return false;
+});
+
+Check("fuzzy consulted for single keyword", fuzzyUsed > 0);
+
+// from: 来源筛选
+var src = new ClipboardStore(100, TimeSpan.FromDays(30));
+src.Add("alpha wechat content", "Weixin");
+src.Add("chrome content", "Chrome");
+Check("from: half-width", src.Search("from:weixin", 10).Count == 1);
+Check("from: full-width colon", src.Search("from\uFF1Aweixin", 10).Count == 1);
+Check("from: plus keyword", src.Search("from:weixin alpha", 10).Count == 1);
+Check("from: other source", src.Search("from:chrome", 10).Count == 1);
+Check("from: no match", src.Search("from:qq", 10).Count == 0);
+Check("from: case-insensitive", src.Search("FROM:WEIXIN", 10).Count == 1);
+
+// 空过滤器 = 取头部
+Check("empty filter returns head", src.Search("", 10).Count == 2);
+Check("empty filter limit respected", src.Search("", 1).Count == 1);
+
+// 高亮定位
+var q = ClipboardSearchQuery.Parse("2026 \u5408\u540C");
+Check("query parses 2 keywords", q.Keywords.Count == 2);
+Check("query parses 0 sources", q.SourceTerms.Count == 0);
+var locate = "xxxxx\u5408\u540Cyyy2026";                             // 合同在第 5 位，2026 在后
+Check("FirstMatchIndex = earliest hit", ClipboardSearchQuery.FirstMatchIndex(locate, q.Keywords) == 5);
+Check("MatchesAll true", ClipboardSearchQuery.MatchesAll(locate, q.Keywords));
+Check("MatchesAll false", !ClipboardSearchQuery.MatchesAll("only 2026 here", q.Keywords));
+Check("FirstMatchIndex -1 on miss", ClipboardSearchQuery.FirstMatchIndex("nothing", q.Keywords) == -1);
+
+// ---------------------------------------------------------------- 4. 队列
+Console.WriteLine("[4] paste queue");
+
+ClipboardPasteQueue.Clear();
+ClipboardPasteQueue.Lifo = false;
+Check("queue starts empty", ClipboardPasteQueue.Count == 0);
+Check("take on empty returns null", ClipboardPasteQueue.Take() is null);
+
+ClipboardQueueItem Item(string text) => new()
+{
+    Kind = ClipboardQueueKind.Text,
+    Preview = text,
+    Text = text
+};
+
+Check("enqueue a", ClipboardPasteQueue.Enqueue(Item("a")));
+Check("enqueue b", ClipboardPasteQueue.Enqueue(Item("b")));
+Check("enqueue c", ClipboardPasteQueue.Enqueue(Item("c")));
+Check("duplicate enqueue rejected", !ClipboardPasteQueue.Enqueue(Item("b")));
+Check("queue count = 3", ClipboardPasteQueue.Count == 3);
+
+Check("FIFO takes first", ClipboardPasteQueue.Take()?.Text == "a");
+Check("queue count = 2", ClipboardPasteQueue.Count == 2);
+
+ClipboardPasteQueue.Lifo = true;
+Check("LIFO takes last", ClipboardPasteQueue.Take()?.Text == "c");
+ClipboardPasteQueue.Lifo = false;
+
+var remaining = ClipboardPasteQueue.Snapshot();
+Check("remaining is b", remaining.Count == 1 && remaining[0].Text == "b");
+Check("remove existing", ClipboardPasteQueue.Remove(remaining[0]));
+Check("queue empty after remove", ClipboardPasteQueue.Count == 0);
+
+// 容量上限：满了丢最早一条，不拒收新内容
+for (var i = 0; i < 105; i++)
+{
+    ClipboardPasteQueue.Enqueue(Item("item-" + i));
 }
 
-var todoKept = false;
-foreach (var e in todoTrim.Snapshot())
-{
-    if (e.Id == todoId)
-    {
-        todoKept = true;
-    }
-}
+Check("queue capped at 100", ClipboardPasteQueue.Count == 100);
+Check("oldest evicted", ClipboardPasteQueue.Snapshot()[0].Text == "item-5");
+ClipboardPasteQueue.Clear();
+Check("clear empties queue", ClipboardPasteQueue.Count == 0);
 
-Console.WriteLine("todo trim exemption: count=" + todoTrim.Count + " kept=" + todoKept);
-Console.WriteLine(todoTrim.Count == 3 && todoKept ? "TODO TRIM EXEMPTION = PASS" : "TODO TRIM EXEMPTION = FAIL");
+// 条目转换：图片文件不存在时返回 null
+var qStore = new ClipboardStore(100, TimeSpan.FromDays(30));
+qStore.Add("queue source text", "probe");
+var qTextEntry = qStore.Snapshot().First(e => e.Kind == ClipboardEntryKind.Text);
+var fromText = ClipboardPasteQueue.FromEntry(qTextEntry, qStore);
+Check("FromEntry text ok", fromText is not null && fromText.Text == "queue source text");
 
-// ---- 标记与位置解耦 + 归档 + 独立持久化 ----
-var decouple = new ClipboardStore(100, TimeSpan.FromDays(30));
-decouple.Add("marked-item-content", "probe");
-var markedId = decouple.Snapshot()[0].Id;
+var ghostImage = Path.Combine(root, "ghost.png");
+await File.WriteAllTextAsync(ghostImage, "x");
+qStore.AddImage(ghostImage, 0x1234UL, 10, 10, 1, "probe");
+var qImageEntry = qStore.Snapshot().First(e => e.Kind == ClipboardEntryKind.Image);
+File.Delete(ghostImage);
+Check("FromEntry missing image returns null", ClipboardPasteQueue.FromEntry(qImageEntry, qStore) is null);
 
-decouple.ToggleFavorite(markedId);
-decouple.ToggleTodo(markedId);           // 同一可条既收藏又待办（互斥是老实现的 bug）
-var marked = decouple.Snapshot().First(e => e.Id == markedId);
-var stacked = marked.IsFavorite && marked.IsTodo;
-var notPinned = !marked.IsPinned;        // 默认 TodoAutoPin = false：标记不改变位置
-Console.WriteLine("stacked favorite+todo=" + stacked + " autoPinned=" + marked.IsPinned);
-Console.WriteLine(stacked && notPinned ? "MARK DECOUPLED = PASS" : "MARK DECOUPLED = FAIL");
+// ---------------------------------------------------------------- 5. 旧数据兼容
+Console.WriteLine("[5] legacy snapshot compatibility");
 
-// 归档：记录与内容保留，且与删除区分（归档后条目仍在库里）
-var archived = decouple.ToggleTodoArchive(markedId);
-var archivedEntry = decouple.Snapshot().First(e => e.Id == markedId);
-var stillPresent = decouple.Snapshot().Any(e => e.Id == markedId);
-Console.WriteLine("archive=" + archived + " keptInStore=" + stillPresent + " archivedAt=" + (archivedEntry.ArchivedAt is not null));
-Console.WriteLine(archived && stillPresent && archivedEntry.IsTodoArchived ? "TODO ARCHIVE = PASS" : "TODO ARCHIVE = FAIL");
+var legacyHistory = Path.Combine(root, "legacy-history.json");
+var legacyMarks = Path.Combine(root, "legacy-marks.json");
+var now = DateTime.Now.Ticks;
 
-// 独立持久化：marks 与 history 分开落盘，且 marks 内容不写进 history
-var markRoot = Path.Combine(Path.GetTempPath(), "cb_probe_marks");
-Directory.CreateDirectory(markRoot);
-var mHistory = Path.Combine(markRoot, "h.json");
-var mMarks = Path.Combine(markRoot, "m.json");
-decouple.Persist(mHistory, mMarks);
-var historyJson = File.Exists(mHistory) ? File.ReadAllText(mHistory) : string.Empty;
-var marksJson = File.Exists(mMarks) ? File.ReadAllText(mMarks) : string.Empty;
-var marksHasContent = marksJson.Contains("marked-item-content", StringComparison.Ordinal);
-var historyHasContent = historyJson.Contains("marked-item-content", StringComparison.Ordinal);
-Console.WriteLine("marksFileHasMarked=" + marksHasContent + " historyFileHasMarked=" + historyHasContent);
+// 旧版字段：X(置顶) / TD(待办) / AR(归档) / AA(归档时间) / PU(置顶到期) / RA(提醒时间)
+var legacyJson =
+    "{\"V\":1,\"N\":4,\"E\":[" +
+    "{\"K\":0,\"H\":\"" + ClipboardIndexEntry.HashOf("legacy pinned item") + "\",\"T\":\"legacy pinned item\",\"S\":\"probe\",\"C\":" + now + ",\"F\":false,\"X\":true,\"PU\":" + now + "}," +
+    "{\"K\":0,\"H\":\"" + ClipboardIndexEntry.HashOf("legacy todo item") + "\",\"T\":\"legacy todo item\",\"S\":\"probe\",\"C\":" + now + ",\"F\":false,\"TD\":true,\"AR\":true,\"AA\":" + now + ",\"RA\":" + now + "}" +
+    "]}";
+await File.WriteAllTextAsync(legacyHistory, legacyJson);
+await File.WriteAllTextAsync(legacyMarks, "{\"V\":1,\"N\":4,\"E\":[]}");
 
-// 只加载 marks（模拟"重启不保留历史"）：标记与内容仍在
-var marksOnlyStore = ClipboardStore.LoadOrCreate(100, TimeSpan.FromDays(30), mHistory, mMarks, loadHistory: false);
-var survived = marksOnlyStore.Snapshot().Any(e => e.IsFavorite && e.IsTodo);
-var textAlive = !string.IsNullOrEmpty(marksOnlyStore.TryGetText(marksOnlyStore.Snapshot()[0].Id));
-Console.WriteLine("marks-only restore: count=" + marksOnlyStore.Count + " markSurvived=" + survived + " contentAlive=" + textAlive);
-Console.WriteLine(marksHasContent && !historyHasContent && survived && textAlive
-    ? "MARKS INDEPENDENT PERSIST = PASS"
-    : "MARKS INDEPENDENT PERSIST = FAIL");
+var legacy = ClipboardStore.LoadOrCreate(100, TimeSpan.FromDays(30), legacyHistory, legacyMarks, loadHistory: true);
+Check("legacy snapshot loads without error", legacy.Count == 2);
 
-// 取消最后一个标记：内容只存在于 marks 的条目应从列表移除
-marksOnlyStore.ToggleFavorite(marksOnlyStore.Snapshot()[0].Id);
-marksOnlyStore.ToggleTodo(marksOnlyStore.Snapshot()[0].Id);
-Console.WriteLine("after unmark all: count=" + marksOnlyStore.Count);
-Console.WriteLine(marksOnlyStore.Count == 0 ? "ORPHAN MARK RELEASED = PASS" : "ORPHAN MARK RELEASED = FAIL");
+var pinned = legacy.Snapshot().FirstOrDefault(e => e.Preview.Contains("pinned", StringComparison.Ordinal));
+Check("legacy pin (X) merged into favorite", pinned is not null && pinned.IsFavorite);
 
-Console.WriteLine(textOk == 2 && imageOk == 2 ? "RESULT = PASS" : "RESULT = FAIL (textOk=" + textOk + " imageOk=" + imageOk + ")");
+var todo = legacy.Snapshot().FirstOrDefault(e => e.Preview.Contains("todo", StringComparison.Ordinal));
+Check("legacy todo (TD) ignored, not favorite", todo is not null && !todo.IsFavorite);
+Check("legacy favorite count = 1", legacy.FavoriteCount == 1);
 
-// ---- phase 3.5: from: 来源筛选 ----
-Console.WriteLine("== phase 3.5: from: source filter ==");
-var srcStore = new ClipboardStore(5000, TimeSpan.FromDays(30));
-srcStore.Add("alpha wechat content", "Weixin");
-srcStore.Add("chrome content", "Chrome");
+// 重写一遍：旧字段不再被写出
+var rewrittenHistory = Path.Combine(root, "rewritten-history.json");
+var rewrittenMarks = Path.Combine(root, "rewritten-marks.json");
+legacy.Persist(rewrittenHistory, rewrittenMarks);
+var rewrittenJson = await File.ReadAllTextAsync(rewrittenHistory);
+var rewrittenMarksJson = await File.ReadAllTextAsync(rewrittenMarks);
+Check("legacy X not re-emitted", !rewrittenJson.Contains("\"X\":", StringComparison.Ordinal));
+Check("legacy TD not re-emitted", !rewrittenJson.Contains("\"TD\":", StringComparison.Ordinal));
+Check("legacy RA not re-emitted", !rewrittenJson.Contains("\"RA\":", StringComparison.Ordinal));
 
-var c1 = srcStore.Search("from:weixin", 10).Count;
-var c2 = srcStore.Search("from：weixin", 10).Count;          // 全角冒号
-var c3 = srcStore.Search("from:weixin alpha", 10).Count;     // 来源 + 内容
-var c4 = srcStore.Search("from:chrome", 10).Count;
-var c5 = srcStore.Search("from:qq", 10).Count;               // 无命中
-Console.WriteLine("from:weixin=" + c1 + " from(全角)=" + c2 + " from:weixin+alpha=" + c3 + " from:chrome=" + c4 + " from:qq=" + c5);
-Console.WriteLine(c1 == 1 && c2 == 1 && c3 == 1 && c4 == 1 && c5 == 0 ? "SOURCE FILTER = PASS" : "SOURCE FILTER = FAIL");
+// 损坏文件不拖垮加载
+var brokenPath = Path.Combine(root, "broken.json");
+await File.WriteAllTextAsync(brokenPath, "{ this is not json ");
+var broken = ClipboardStore.LoadOrCreate(100, TimeSpan.FromDays(30), brokenPath, brokenPath, loadHistory: true);
+Check("broken snapshot falls back to empty", broken.Count == 0);
 
-// ---- phase 4: 规模压测（5000 条典型文本的持久化/恢复开销）----
-Console.WriteLine("== phase 4: scale (5000 entries x ~200 chars) ==");
-var scalePath = Path.Combine(dir, "scale.json");
+// ---------------------------------------------------------------- 6. 规模压测
+Console.WriteLine("[6] scale (5000 entries x ~200 chars)");
+
+var scalePath = Path.Combine(root, "scale.json");
+var scaleMarks = Path.Combine(root, "scale-marks.json");
 var scaleStore = new ClipboardStore(5000, TimeSpan.FromDays(30));
-
 var rng = new Random(20260916);
 for (var i = 0; i < 5000; i++)
 {
@@ -264,45 +356,136 @@ for (var i = 0; i < 5000; i++)
     scaleStore.Add(new string(chars), "bench");
 }
 
-Console.WriteLine("populated count=" + scaleStore.Count);
+Check("scale populated", scaleStore.Count == 5000);
 
 var sw = System.Diagnostics.Stopwatch.StartNew();
-var scaleMarks = Path.Combine(Path.GetDirectoryName(scalePath)!, "scale-marks.json");
 scaleStore.Persist(scalePath, scaleMarks);
 sw.Stop();
-Console.WriteLine("persist 5000 entries: " + sw.ElapsedMilliseconds + " ms");
-
-Console.WriteLine("json size=" + (new FileInfo(scalePath).Length / 1024.0).ToString("0") + " KB");
+Console.WriteLine("        persist 5000: " + sw.ElapsedMilliseconds + " ms, size " + (new FileInfo(scalePath).Length / 1024) + " KB");
 
 sw.Restart();
-var restored2 = ClipboardStore.LoadOrCreate(5000, TimeSpan.FromDays(30), scalePath, scaleMarks, loadHistory: true);
+var scaleRestored = ClipboardStore.LoadOrCreate(5000, TimeSpan.FromDays(30), scalePath, scaleMarks, loadHistory: true);
 sw.Stop();
-Console.WriteLine("restore 5000 entries: " + sw.ElapsedMilliseconds + " ms (count=" + restored2.Count + ")");
+var restoreMs = sw.ElapsedMilliseconds;
+Console.WriteLine("        restore 5000: " + restoreMs + " ms, count " + scaleRestored.Count);
+Check("scale restore count", scaleRestored.Count == 5000);
+Check("restore 5000 under 3000ms", restoreMs < 3000);
 
-// 二次 Persist（去重后已置顶的稳态改写，内容相同）
 sw.Restart();
-restored2.Persist(scalePath, scaleMarks);
+scaleRestored.Persist(scalePath, scaleMarks);
 sw.Stop();
-Console.WriteLine("re-persist (unchanged data): " + sw.ElapsedMilliseconds + " ms");
+Console.WriteLine("        re-persist (unchanged): " + sw.ElapsedMilliseconds + " ms");
+
+// 检索延迟：5000 条上跑一次双关键词
+sw.Restart();
+var scaleHit = scaleRestored.Search("aaaa bbbb", 50);
+sw.Stop();
+Console.WriteLine("        search 5000 entries: " + sw.ElapsedMilliseconds + " ms, hits " + scaleHit.Count);
+Check("search on 5000 under 200ms", sw.ElapsedMilliseconds < 200);
+
+// ---------------------------------------------------------------- 7. 真实数据（只读副本）
+if (args.Length > 0 && Directory.Exists(args[0]))
+{
+    Console.WriteLine("[7] real data load (read-only copy of " + args[0] + ")");
+
+    var copyRoot = Path.Combine(root, "real");
+    Directory.CreateDirectory(copyRoot);
+    var realHistory = Path.Combine(copyRoot, "history.json");
+    var realMarks = Path.Combine(copyRoot, "marks.json");
+    File.Copy(Path.Combine(args[0], "history.json"), realHistory, true);
+    File.Copy(Path.Combine(args[0], "marks.json"), realMarks, true);
+
+    var real = ClipboardStore.LoadOrCreate(5000, TimeSpan.FromDays(90), realHistory, realMarks, loadHistory: true);
+    var texts = real.Snapshot().Count(e => e.Kind == ClipboardEntryKind.Text);
+    var images = real.Snapshot().Count(e => e.Kind == ClipboardEntryKind.Image);
+    var files = real.Snapshot().Count(e => e.Kind == ClipboardEntryKind.File);
+    Console.WriteLine("        loaded " + real.Count + " entries (text " + texts + ", image " + images + ", file " + files + "), favorites " + real.FavoriteCount);
+
+    Check("real snapshot loads without error", real.Count > 0);
+
+    var missingPayload = 0;
+    foreach (var entry in real.Snapshot())
+    {
+        var ok = entry.Kind == ClipboardEntryKind.Image
+            ? !string.IsNullOrEmpty(real.TryGetImagePath(entry.Id))
+            : !string.IsNullOrEmpty(real.TryGetText(entry.Id));
+        if (!ok)
+        {
+            missingPayload++;
+        }
+    }
+
+    Console.WriteLine("        entries with missing payload: " + missingPayload);
+    Check("no missing payloads in real data", missingPayload == 0);
+
+    // 拿一条真实记录的首个词做检索，验证"加载出来的数据真的能搜到"
+    var probeEntry = real.Snapshot().FirstOrDefault(e => e.Kind == ClipboardEntryKind.Text);
+    if (probeEntry is not null)
+    {
+        var token = probeEntry.SearchText
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(t => t.Length >= 2) ?? string.Empty;
+
+        if (token.Length > 0)
+        {
+            var hits = real.Search(token, 20);
+            Console.WriteLine("        search token len " + token.Length + " -> hits " + hits.Count);
+            Check("real data searchable", hits.Count > 0);
+        }
+    }
+
+    // 真实数据重写一遍：不应报错，且旧字段不再出现
+    var realOutHistory = Path.Combine(copyRoot, "out-history.json");
+    var realOutMarks = Path.Combine(copyRoot, "out-marks.json");
+    real.Persist(realOutHistory, realOutMarks);
+    var realOutJson = await File.ReadAllTextAsync(realOutHistory);
+    Check("real data re-persist drops legacy fields", !realOutJson.Contains("\"X\":", StringComparison.Ordinal) && !realOutJson.Contains("\"TD\":", StringComparison.Ordinal));
+
+    var realReload = ClipboardStore.LoadOrCreate(5000, TimeSpan.FromDays(90), realOutHistory, realOutMarks, loadHistory: true);
+    Check("real data survives rewrite round-trip", realReload.Count == real.Count);
+}
+
+// ---------------------------------------------------------------- 8. 设置兼容
+// 旧 settings.json 里带着已删除的键（ReminderSound / SortTodosByDue / TodoAutoPin / WhenQuickOptions）。
+// 如果反序列化失败，Load() 会静默回退默认值 —— 用户的 Win+V 热键就被悄悄改回 Ctrl+Shift+V。
+// 这类静默失败只能靠"读回来的值 vs 文件里的值"对比发现。
+Console.WriteLine("[8] settings compatibility");
+
+var settingsPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "Lertaro",
+    "Lertaro.Plugins.ClipboardHistory",
+    "settings.json");
+
+if (File.Exists(settingsPath))
+{
+    var rawSettings = await File.ReadAllTextAsync(settingsPath);
+    using var settingsDoc = System.Text.Json.JsonDocument.Parse(rawSettings);
+    var rawHotkey = settingsDoc.RootElement.TryGetProperty("Hotkey", out var hk) ? hk.GetString() : null;
+
+    var live = ClipboardSettings.Current;
+    Console.WriteLine("        file hotkey len " + (rawHotkey?.Length ?? 0) + ", loaded hotkey len " + live.Hotkey.Length);
+    Check("settings with removed keys still parse", rawHotkey is null || live.Hotkey == rawHotkey);
+    Check("LastSpace in range", live.LastSpace is >= 0 and <= 2);
+    Check("MaxEntries preserved", live.MaxEntries is >= 50 and <= 200_000);
+}
+else
+{
+    Console.WriteLine("        (no settings.json, skipped)");
+}
+
+// ---------------------------------------------------------------- 汇总
+Console.WriteLine();
+Console.WriteLine("RESULT: " + passes + " passed, " + failures + " failed");
+Console.WriteLine(failures == 0 ? "OVERALL = PASS" : "OVERALL = FAIL");
 
 try
 {
-    Directory.Delete(dir, true);
+    Directory.Delete(root, true);
 }
 catch
 {
     // 临时目录删不掉无妨
 }
 
-static int CountOccurrences(string text, string needle)
-{
-    var count = 0;
-    var index = 0;
-    while ((index = text.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
-    {
-        count++;
-        index += needle.Length;
-    }
-
-    return count;
-}
+return failures == 0 ? 0 : 1;

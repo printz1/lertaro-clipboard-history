@@ -110,32 +110,15 @@ internal sealed class ClipboardIndexEntry
 
     internal DateTime CreatedAt { get; }
 
-    internal bool IsPinned { get; set; }
-
     /// <summary>
-    /// 收藏：与置顶语义不同 —— 收藏条目永不淘汰（不过期、不受容量/预算限制）、
-    /// 持久化永久保留，除非用户显式取消或删除；置顶只影响排序。
+    /// 收藏（唯一的标记）：永不淘汰（不过期、不受容量/预算限制）、持久化永久保留，
+    /// 在面板里单独成组，并有独立空间可一键进入。取代了旧版的"置顶 / 收藏 / 待办"三套并行标记
+    /// —— 三者语义重叠，实际使用中只会互相干扰。
     /// </summary>
     internal bool IsFavorite { get; set; }
 
     /// <summary>
-    /// 待办：默认永久置顶，且与收藏同级豁免淘汰（未完成的事不该被清掉），可设提醒时间。
-    /// </summary>
-    internal bool IsTodo { get; set; }
-
-    /// <summary>置顶到期时间。null = 无期限置顶（仅排序）。</summary>
-    internal DateTime? PinnedUntil { get; set; }
-
-    /// <summary>提醒时间（单次）。到点触发一次提醒后由 Store 清空。</summary>
-    internal DateTime? RemindAt { get; set; }
-
-    /// <summary>待办已归档（完成）。归档 ≠ 删除：内容与记录保留，只是从进行中的待办里收起。</summary>
-    internal bool IsTodoArchived { get; set; }
-
-    internal DateTime? ArchivedAt { get; set; }
-
-    /// <summary>
-    /// 该条只存在于"收藏/待办"独立存储（不在历史里）。用于：取消最后一个标记时，
+    /// 该条只存在于"收藏"独立存储（不在历史里）。用于：取消收藏时，
     /// 若它已不属于历史，就从列表移除（内容只在 marks 存储里的条目不该继续占位）。
     /// </summary>
     internal bool MarksOnly { get; set; }
@@ -165,27 +148,9 @@ internal sealed class ClipboardIndexEntry
                 text += "  ·  " + SourceProcess;
             }
 
-            if (IsTodo)
-            {
-                text = (IsTodoArchived ? "已归档  ·  " : "待办  ·  ") + text;
-            }
-            else if (IsFavorite)
+            if (IsFavorite)
             {
                 text = "已收藏  ·  " + text;
-            }
-            else if (IsPinned)
-            {
-                text = "已固定  ·  " + text;
-            }
-
-            if (RemindAt is { } remind)
-            {
-                text += "  ·  提醒 " + remind.ToString("MM-dd HH:mm");
-            }
-
-            if (PinnedUntil is { } until)
-            {
-                text += "  ·  置顶至 " + until.ToString("MM-dd HH:mm");
             }
 
             return text;

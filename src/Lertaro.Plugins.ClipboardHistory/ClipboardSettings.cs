@@ -72,35 +72,11 @@ internal sealed class ClipboardSettings
     /// <summary>悬停预览浮窗：鼠标停在条目上弹出全文/大图。关闭后悬停无浮窗。</summary>
     public bool HoverPreview { get; set; } = true;
 
-    /// <summary>提醒提示音（系统"提醒"音，跟随系统音量与静音）。</summary>
-    public bool ReminderSound { get; set; } = true;
-
-    /// <summary>待办按紧急度排序：临近时间越近越靠上（已错过的排最顶）。</summary>
-    public bool SortTodosByDue { get; set; } = true;
-
     /// <summary>
-    /// 标记待办时自动置顶。默认关 —— 标记只应附加属性，不改变条目位置；
-    /// 打开后待办会自动浮到"置顶"组（旧行为）。
+    /// 上次停留的面板空间（0 = 历史，1 = 收藏，2 = 队列）。不在配置面板里暴露 ——
+    /// 它只负责记住位置。收藏是长期存放的地方，每次打开都退回"历史"会让它形同虚设。
     /// </summary>
-    public bool TodoAutoPin { get; set; }
-
-    /// <summary>
-    /// 时间选择弹窗里的快捷项（可自由配置，点击那一刻按此处文本解析）。
-    /// 支持：5 分钟后 / 1 小时后 / 3 天后 / 今天 18:00 / 明天 9:00 / 9-17 14:30 等。
-    /// 日历 + 时/分点选始终可用，因此这里只是便利项，不构成任何限制。
-    /// </summary>
-    public List<string> WhenQuickOptions { get; set; } =
-    [
-        "5 分钟后",
-        "15 分钟后",
-        "30 分钟后",
-        "1 小时后",
-        "今天 18:00",
-        "明天 9:00",
-        "明天 14:00",
-        "3 天后",
-        "下周此时"
-    ];
+    public int LastSpace { get; set; }
 
     internal ClipboardSettings Clone() => new()
     {
@@ -114,10 +90,7 @@ internal sealed class ClipboardSettings
         MaxImageMB = MaxImageMB,
         PersistHistory = PersistHistory,
         HoverPreview = HoverPreview,
-        ReminderSound = ReminderSound,
-        SortTodosByDue = SortTodosByDue,
-        TodoAutoPin = TodoAutoPin,
-        WhenQuickOptions = [.. WhenQuickOptions]
+        LastSpace = LastSpace
     };
 
     /// <summary>把副本的规范化结果写回当前设置并落盘。</summary>
@@ -135,39 +108,23 @@ internal sealed class ClipboardSettings
             MaxImageMB = Math.Clamp(staged.MaxImageMB, 1, 200);
             PersistHistory = staged.PersistHistory;
             HoverPreview = staged.HoverPreview;
-            ReminderSound = staged.ReminderSound;
-            SortTodosByDue = staged.SortTodosByDue;
-            TodoAutoPin = staged.TodoAutoPin;
-            WhenQuickOptions = NormalizeQuickOptions(staged.WhenQuickOptions);
             _current = this;
         }
 
         Save();
     }
 
-    /// <summary>快捷项规范化：去空白、丢空项、去重、上限 24 条。</summary>
-    internal static List<string> NormalizeQuickOptions(IEnumerable<string>? options)
+    /// <summary>记住上次的面板空间。不写进配置面板，改完直接落盘。</summary>
+    internal void RememberSpace(int space)
     {
-        var result = new List<string>();
-        if (options is not null)
+        var value = Math.Clamp(space, 0, 2);
+        if (LastSpace == value)
         {
-            foreach (var raw in options)
-            {
-                var value = raw?.Trim();
-                if (string.IsNullOrEmpty(value) || result.Contains(value))
-                {
-                    continue;
-                }
-
-                result.Add(value);
-                if (result.Count >= 24)
-                {
-                    break;
-                }
-            }
+            return;
         }
 
-        return result.Count > 0 ? result : [.. new ClipboardSettings().WhenQuickOptions];
+        LastSpace = value;
+        Save();
     }
 
     internal static List<string> NormalizeKeywords(IEnumerable<string>? keywords)
@@ -229,7 +186,6 @@ internal sealed class ClipboardSettings
                     loaded.TriggerKeywords = NormalizeKeywords(loaded.TriggerKeywords);
                     loaded.MaxEntries = Math.Clamp(loaded.MaxEntries, 50, 200_000);
                     loaded.RetentionDays = Math.Clamp(loaded.RetentionDays, 0, 3650);
-                    loaded.WhenQuickOptions = NormalizeQuickOptions(loaded.WhenQuickOptions);
                     loaded.MaxImageMB = Math.Clamp(loaded.MaxImageMB, 1, 200);
                     if (string.IsNullOrWhiteSpace(loaded.Hotkey))
                     {

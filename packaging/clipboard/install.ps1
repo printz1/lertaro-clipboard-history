@@ -64,7 +64,16 @@ if (-not (Test-Path (Join-Path $src "$pluginName.dll")))
 }
 
 Copy-Item -Path (Join-Path $src "$pluginName.dll") -Destination $dest -Force
-Copy-Item -Path (Join-Path $src "$pluginName.pdb") -Destination $dest -Force -ErrorAction SilentlyContinue
+
+# Release packages ship no .pdb (debug symbols embed absolute source paths of the
+# build machine). Remove any leftover from an older install so it cannot shadow
+# the new dll.
+$stalePdb = Join-Path $dest "$pluginName.pdb"
+if (Test-Path $stalePdb)
+{
+    [System.IO.File]::Delete($stalePdb)
+    Write-Host "[*] Removed stale $pluginName.pdb" -ForegroundColor Yellow
+}
 
 Write-Host ""
 Write-Host "[OK] Plugin installed to: $dest" -ForegroundColor Green

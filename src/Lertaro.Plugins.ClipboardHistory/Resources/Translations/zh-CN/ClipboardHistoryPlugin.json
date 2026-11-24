@@ -1,15 +1,15 @@
 {
   "ClipboardHistoryPlugin_Name": "剪贴板历史",
-  "ClipboardHistoryPlugin_Description": "记录复制过的文本、图片与文件，输入 cb 或 clip 调用；文本持久化为 JSON，图片以 PNG 存于数据目录。",
+  "ClipboardHistoryPlugin_Description": "记录复制过的文本、图片与文件，输入 cb 或 clip 调用；支持多关键词组合搜索、收藏常驻与连续粘贴队列。",
   "ClipboardHistory_Config_Group_General": "常规",
   "ClipboardHistory_Config_Hotkey_Label": "打开剪贴板历史的全局热键",
   "ClipboardHistory_Config_Hotkey_Desc": "直接填写组合键文本，例如 Win+V、Ctrl+Shift+V、Ctrl+`。由插件自己注册，所以宿主不认的 Win 组合也能用。注意：若已开启 Windows 自带的剪贴板历史，Win+V 会被系统占用。改完点应用立即生效，无需重启。",
   "ClipboardHistory_Config_Keywords_Label": "触发词",
   "ClipboardHistory_Config_Keywords_Desc": "在搜索框输入这些词（可跟过滤词）即可调出剪贴板历史，例如输入 “cb token”。每行一个。",
   "ClipboardHistory_Config_MaxEntries_Label": "最多保留条目数",
-  "ClipboardHistory_Config_MaxEntries_Desc": "超过后从最旧的开始淘汰（已固定的条目最后淘汰）。默认 5000，约占用 6 MB 内存。修改后需重启宿主生效。",
+  "ClipboardHistory_Config_MaxEntries_Desc": "超过后从最旧的开始淘汰（已收藏的条目不会淘汰）。默认 5000，约占用 6 MB 内存。修改后需重启宿主生效。",
   "ClipboardHistory_Config_RetentionDays_Label": "保留天数",
-  "ClipboardHistory_Config_RetentionDays_Desc": "超过这个天数的未固定条目会被淘汰。填 0 表示不按时间淘汰。修改后需重启宿主生效。",
+  "ClipboardHistory_Config_RetentionDays_Desc": "超过这个天数的未收藏条目会被淘汰。填 0 表示不按时间淘汰。修改后需重启宿主生效。",
   "ClipboardHistory_Config_Pause_Label": "暂停记录",
   "ClipboardHistory_Config_Pause_Desc": "打开后停止抓取新的剪贴板内容（已有历史仍可查询），处理敏感内容时用。",
   "ClipboardHistory_Config_ShowSource_Label": "显示来源进程",
@@ -21,13 +21,5 @@
   "ClipboardHistory_Config_PersistHistory_Label": "重启后保留历史",
   "ClipboardHistory_Config_PersistHistory_Desc": "把历史（含文本全文与图片）保存到插件数据目录的 history.json，重启宿主后自动恢复。注意：文本会以明文存放在本机磁盘，对保密要求高的内容请配合“暂停记录”使用。关闭此项则重启即清空。",
   "ClipboardHistory_Config_HoverPreview_Label": "悬停预览",
-  "ClipboardHistory_Config_HoverPreview_Desc": "鼠标停在条目上约半秒弹出浮窗，可滚动查看全文、选中并复制，图片显示大图。行内已经能看全的短内容不会弹。关闭后悬停无任何浮窗。",
-  "ClipboardHistory_Config_ReminderSound_Label": "提醒提示音",
-  "ClipboardHistory_Config_ReminderSound_Desc": "待办提醒或置顶到期时播放系统“提醒”音（跟随系统音量与静音状态，系统静音时不会响）。",
-  "ClipboardHistory_Config_SortTodosByDue_Label": "待办按紧急度排序",
-  "ClipboardHistory_Config_SortTodosByDue_Desc": "待办筛选视图内按临近时间排序：越接近提醒时刻的越靠上，已错过的排在最顶部；关闭后按加入时间倒序。默认时间轴不受影响。",
-  "ClipboardHistory_Config_TodoAutoPin_Label": "待办自动置顶",
-  "ClipboardHistory_Config_TodoAutoPin_Desc": "标记待办时自动把它浮到“置顶”分组。默认关闭 —— 标记只附加属性、不改变条目位置；打开后待办会自动置顶（旧行为）。",
-  "ClipboardHistory_Config_WhenQuickOptions_Label": "时间选择器的快捷项",
-  "ClipboardHistory_Config_WhenQuickOptions_Desc": "置顶/提醒弹窗里显示的快捷项，一行一条，点击那一刻解析。支持：5 分钟后 / 1 小时后 / 3 天后 / 今天 18:00 / 明天 9:00 / 9-17 14:30。日历与时/分点选始终可用，这里只是便利项。"
+  "ClipboardHistory_Config_HoverPreview_Desc": "鼠标停在条目上约半秒弹出浮窗，可滚动查看全文、选中并复制，图片显示大图。行内已经能看全的短内容不会弹。关闭后悬停无任何浮窗（按住 Ctrl+Space 的快速预览不受影响）。"
 }

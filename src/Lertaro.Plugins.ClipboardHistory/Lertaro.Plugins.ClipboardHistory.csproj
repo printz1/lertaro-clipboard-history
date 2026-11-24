@@ -9,13 +9,18 @@
     <AssemblyName>Lertaro.Plugins.ClipboardHistory</AssemblyName>
     <RootNamespace>Lertaro.Plugins.ClipboardHistory</RootNamespace>
 
-    <Version>0.13.7</Version>
-    <AssemblyVersion>0.13.7.0</AssemblyVersion>
-    <FileVersion>0.13.7.0</FileVersion>
-    <Description>Lertaro 原生插件：剪贴板历史（文本/图片/文件，持久化）</Description>
+    <Version>0.14.0</Version>
+    <AssemblyVersion>0.14.0.0</AssemblyVersion>
+    <FileVersion>0.14.0.0</FileVersion>
+    <Description>Lertaro 原生插件：剪贴板历史（多关键词搜索 / 收藏常驻 / 连续粘贴队列）</Description>
 
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <!-- 分发包不含调试符号：Release 下不生成 pdb，dll 里也就没有 CodeView 记录，
+         避免把构建机的源码路径（C:\0000\tools\lertaro-plugins\...）带进发布物。
+         本地调试用 Debug 配置，不受影响。 -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
 
     <!-- 开发指南「打包与分发 §2」：编译后自动把产物拷到宿主的 Plugins\<插件名>\，即改即测。
          Program Files 需要管理员权限；非提权编译时 Copy 失败但不影响构建（ContinueOnError）。
@@ -35,7 +40,7 @@
   </ItemGroup>
 
   <Target Name="DeployToLertaro" AfterTargets="Build" Condition="'$(LertaroSkipDeploy)' != 'true'">
-    <Copy SourceFiles="$(TargetDir)$(TargetName).dll;$(TargetDir)$(TargetName).pdb"
+    <Copy SourceFiles="$(TargetDir)$(TargetName).dll"
           DestinationFolder="$(LertaroPluginsDir)\$(TargetName)"
           SkipUnchangedFiles="true"
           ContinueOnError="true" />

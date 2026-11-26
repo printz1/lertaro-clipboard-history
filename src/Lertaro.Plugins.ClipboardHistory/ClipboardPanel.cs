@@ -39,7 +39,7 @@ internal static class ClipboardPanel
     /// 那条路径依赖宿主 PluginWindow 怎么包 Content，宿主一变就静默失败，
     /// 结果就是 ★收藏 / ☐待办 两个 chip 永远建不出来（v0.12.0 实测踩过）。
     /// </summary>
-    private static StackPanel? _chipsRow;
+    private static Panel? _chipsRow;
     private static TextBox? _search;
     private static TextBlock? _watermark;
     private static TextBlock? _hint;
@@ -295,7 +295,7 @@ internal static class ClipboardPanel
 
         _watermark = new TextBlock
         {
-            Text = "输入即过滤；空格多关键词 AND，type:/fav:/after: 可精筛",
+            Text = "输入即过滤；空格分隔多个关键词（AND）",
             FontSize = 14,
             Margin = new Thickness(10, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
@@ -339,13 +339,14 @@ internal static class ClipboardPanel
         searchRow.Children.Add(_sourceCombo);
         header.Children.Add(searchRow);
 
-        var chips = new StackPanel
+        // 用 WrapPanel：窗口只有 780 宽，空间 + 类型 + 时间三组 chip 在一起必然撑爆一行，
+        // 换行比"截断/挤成两个像素"体面。chips 由 RebuildChips 统一重建。
+        var chips = new WrapPanel
         {
             Orientation = Orientation.Horizontal,
             Margin = new Thickness(0, 8, 0, 0)
         };
 
-        // chip 由 RebuildChips 统一重建（类型 + 状态筛选都在里面），这里只登记容器
         _chipsRow = chips;
         header.Children.Add(chips);
 
@@ -705,6 +706,97 @@ internal static class ClipboardPanel
         return chip;
     }
 
+    /// <summary>时间快选 chip：与分组头弹出的时间线共用同一套区间，再点一次取消。</summary>
+    private static UIElement MakeTimeChip(string label, DateTime from, DateTime to, ClipboardStore store, Color accent)
+    {
+        var active = IsCurrentFilter(from, to) && _space != PanelSpace.Queue;
+        var enabled = _space != PanelSpace.Queue;
+        var textBrush = _themeText ?? SystemColors.ControlTextBrush;
+
+        var chip = new Border
+        {
+            Child = new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                Foreground = active ? new SolidColorBrush(accent) : textBrush,
+                Opacity = enabled ? 1.0 : 0.35
+            },
+            Padding = new Thickness(9, 4, 9, 4),
+            Margin = new Thickness(0, 0, 4, 0),
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            BorderBrush = active ? new SolidColorBrush(accent) : Brushes.Transparent,
+            Background = active
+                ? new SolidColorBrush(Color.FromArgb(22, accent.R, accent.G, accent.B))
+                : Brushes.Transparent,
+            Cursor = enabled ? Cursors.Hand : Cursors.Arrow,
+            IsEnabled = enabled
+        };
+
+        chip.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            ApplyTimeFilter(from, to, label, store);
+            RebuildChips(store, accent);
+        };
+
+        return chip;
+    }
+
+    /// <summary>有任一筛选条件时出现的"清除"chip：一键回到全部/全部时间/全部来源。</summary>
+    private static UIElement MakeClearChip(ClipboardStore store, Color accent)
+    {
+        var chip = new Border
+        {
+            Child = new TextBlock
+            {
+                Text = "清除筛选 ×",
+                FontSize = 12,
+                Foreground = _themeText ?? SystemColors.ControlTextBrush,
+                Opacity = 0.7
+            },
+            Padding = new Thickness(9, 4, 9, 4),
+            Margin = new Thickness(6, 0, 0, 0),
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            BorderBrush = _themeBorderBrush ?? SystemColors.ControlLightBrush,
+            Background = Brushes.Transparent,
+            Cursor = Cursors.Hand
+        };
+
+        chip.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            ResetFilters(store, accent);
+        };
+
+        return chip;
+    }
+
+    /// <summary>清除类型 / 时间 / 来源三类筛选。搜索框里的关键词保留 —— 那是用户自己打的字。</summary>
+    private static void ResetFilters(ClipboardStore store, Color accent)
+    {
+        _typeFilter = ClipType.All;
+        _timeFilterFrom = null;
+        _timeFilterTo = null;
+        _timeFilterLabel = null;
+        _sourceFilter = null;
+
+        if (_sourceCombo is not null && _sourceCombo.SelectedIndex != 0)
+        {
+            _sourceCombo.SelectedIndex = 0;
+        }
+
+        _browsing = false;
+        RebuildChips(store, accent);
+        Refresh(store);
+    }
+
+    /// <summary>当前是否有筛选条件（决定要不要显示"清除"chip）。</summary>
+    private static bool HasNarrowing =>
+        _typeFilter != ClipType.All || _timeFilterFrom is not null || !string.IsNullOrEmpty(_sourceFilter);
+
     private static void RebuildChips(ClipboardStore store, Color accent)
     {
         var chips = _chipsRow;
@@ -720,13 +812,8 @@ internal static class ClipboardPanel
         chips.Children.Add(MakeSpaceChip(ChipLabel("★ 收藏", store.FavoriteCount), PanelSpace.Favorites, store, accent));
         chips.Children.Add(MakeSpaceChip(ChipLabel("队列", ClipboardPasteQueue.Count), PanelSpace.Queue, store, accent));
 
-        // 分隔：右侧是类型筛选，只在历史/收藏里有效
-        chips.Children.Add(new Border
-        {
-            Width = 1,
-            Margin = new Thickness(6, 4, 10, 4),
-            Background = _themeBorderBrush ?? SystemColors.ControlLightBrush
-        });
+        // 分隔：右侧是筛选，只在历史/收藏里有效
+        chips.Children.Add(MakeChipSeparator());
 
         foreach (var (label, type) in new[]
         {
@@ -738,7 +825,27 @@ internal static class ClipboardPanel
         {
             chips.Children.Add(MakeChip(label, type, store, accent));
         }
+
+        // 时间快选：以前只能点分组头再弹时间线，藏得太深；常用区间直接摆出来。
+        var today = DateTime.Today;
+        chips.Children.Add(MakeChipSeparator());
+        chips.Children.Add(MakeTimeChip("今天", today, today, store, accent));
+        chips.Children.Add(MakeTimeChip("近 7 天", today.AddDays(-6), today, store, accent));
+        chips.Children.Add(MakeTimeChip("本月", new DateTime(today.Year, today.Month, 1), today, store, accent));
+
+        // 队列空间不吃筛选条件，就别在那里摆一个"清除筛选"
+        if (_space != PanelSpace.Queue && HasNarrowing)
+        {
+            chips.Children.Add(MakeClearChip(store, accent));
+        }
     }
+
+    private static UIElement MakeChipSeparator() => new Border
+    {
+        Width = 1,
+        Margin = new Thickness(6, 4, 10, 4),
+        Background = _themeBorderBrush ?? SystemColors.ControlLightBrush
+    };
 
     private static string ChipLabel(string label, int count) => count > 0 ? label + " " + count : label;
 
@@ -867,13 +974,17 @@ internal static class ClipboardPanel
                 continue;
             }
 
-            // 时间筛选对收藏不生效 —— 重要的东西不该被"看今天"筛没了
-            if (_timeFilterFrom is not null
-                && !entry.IsFavorite
-                && (entry.CreatedAt < _timeFilterFrom.Value
-                    || entry.CreatedAt > (_timeFilterTo ?? DateTime.MaxValue)))
+            // 时间筛选在两空间都生效。区间两端都按"天"归一化：
+            // 快选传进来的是日期（今天=当天 00:00），不补到当天末尾的话
+            // `CreatedAt > to` 会把今天 0 点之后复制的内容全判掉 —— "今天"永远筛出空结果。
+            if (_timeFilterFrom is not null)
             {
-                continue;
+                var fromDay = _timeFilterFrom.Value.Date;
+                var toDay = _timeFilterTo is { } t ? t.Date.AddDays(1).AddTicks(-1) : DateTime.MaxValue;
+                if (entry.CreatedAt < fromDay || entry.CreatedAt > toDay)
+                {
+                    continue;
+                }
             }
 
             visible++;
@@ -954,11 +1065,18 @@ internal static class ClipboardPanel
 
                 if (visibleEntries.Count == 0)
                 {
+                    // 空结果的三种原因要分开说：条件不同，下一步动作也不同
+                    var timeNarrowed = _timeFilterFrom is not null;
                     _list.Items.Add(MakeEmptyHint(
-                        filter.Length > 0 ? "没有匹配的记录" : "历史还是空的",
+                        filter.Length > 0 ? "没有匹配的记录"
+                            : timeNarrowed ? "这个时间范围内没有记录"
+                            : _typeFilter != ClipType.All ? "这个类型下没有记录"
+                            : "历史还是空的",
                         filter.Length > 0
                             ? "多个关键词用空格分隔；退格可以逐步放宽条件"
-                            : "复制点什么就会出现在这里"));
+                            : timeNarrowed || _typeFilter != ClipType.All
+                                ? "点右侧的「清除筛选 ×」回到全部"
+                                : "复制点什么就会出现在这里"));
                 }
             }
 
@@ -1196,6 +1314,7 @@ internal static class ClipboardPanel
                     + " · Enter 取出下一条",
 
             PanelSpace.Favorites => mode
+                + (_timeFilterLabel is null ? string.Empty : "已筛选 " + _timeFilterLabel + " · ")
                 + "收藏 " + store.FavoriteCount + " 条"
                 + (searching ? " · 匹配 " + shown : string.Empty)
                 + " · Enter 粘贴 · Ctrl+F 取消收藏",

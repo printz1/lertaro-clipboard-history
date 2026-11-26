@@ -120,40 +120,42 @@ public sealed class ClipboardHistoryPlugin : IPlugin, IInstantResultProvider, IA
             // 清扫孤儿图片：名单来自恢复后的索引；持久化关闭时名单为空（全清，与旧行为一致）
             System.Threading.Tasks.Task.Run(() => ClipboardImageCache.SweepCache(_store.ReferencedImagePaths()));
 
-            // 内容变化后 5 秒合并落盘，避免每条复制都写几 MB 的 JSON
-            if (settings.PersistHistory)
-            {
-                _persistTimer = new System.Threading.Timer(
-                    _ =>
+            // 内容变化后 5 秒合并落盘，避免每条复制都写几 MB 的 JSON。
+            // 定时器**始终**创建：设置里"保留历史"是个可以在运行期切换的开关，
+            // 关着就不建定时器会导致重新打开后要重启宿主才生效；
+            // 而且收藏（marks.json）本来就不受这个开关影响，任何时候都该落盘。
+            _persistTimer = new System.Threading.Timer(
+                _ =>
+                {
+                    try
                     {
-                        try
+                        var store = _store;
+                        if (store is null || !store.Dirty)
                         {
-                            var store = _store;
-                            if (store is not null && store.Dirty)
-                            {
-                                var persistHistory = ClipboardSettings.Current.PersistHistory;
-
-                                // 空库不覆盖非空快照：万一恢复环节出了岔子（或出现第二份
-                                // 插件实例），不能让一份空数据把用户的历史抹掉。
-                                if (persistHistory && store.Count == 0 && File.Exists(historyPath))
-                                {
-                                    ClipboardListener.Log("persist skipped: store is empty but a snapshot exists on disk", LogLevel.Warn);
-                                    return;
-                                }
-
-                                // 收藏数据始终落盘（不受历史保留设置影响）
-                                store.Persist(persistHistory ? historyPath : null, marksPath);
-                            }
+                            return;
                         }
-                        catch (Exception ex)
+
+                        var persistHistory = ClipboardSettings.Current.PersistHistory;
+
+                        // 空库不覆盖非空快照：万一恢复环节出了岔子（或出现第二份
+                        // 插件实例），不能让一份空数据把用户的历史抹掉。
+                        if (persistHistory && store.Count == 0 && File.Exists(historyPath))
                         {
-                            ClipboardListener.Log("persist tick failed: " + ex.Message, LogLevel.Warn);
+                            ClipboardListener.Log("persist skipped: store is empty but a snapshot exists on disk", LogLevel.Warn);
+                            return;
                         }
-                    },
-                    null,
-                    PersistIntervalMs,
-                    PersistIntervalMs);
-            }
+
+                        // 收藏数据始终落盘（不受历史保留设置影响）
+                        store.Persist(persistHistory ? historyPath : null, marksPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        ClipboardListener.Log("persist tick failed: " + ex.Message, LogLevel.Warn);
+                    }
+                },
+                null,
+                PersistIntervalMs,
+                PersistIntervalMs);
 
             try
             {
@@ -467,7 +469,20 @@ public sealed class ClipboardHistoryPlugin : IPlugin, IInstantResultProvider, IA
         // 热键立刻重注册，用户不用为了改键而重启宿主
         var applied = _listener?.UpdateHotkey(current.Hotkey) ?? false;
 
-        // 条数上限与保留天数在启动时构造存储实例，需要重启宿主
+        // 条数上限与保留天数也即时生效：改造前它们只在启动时读一次，
+        // 用户改完看不到任何变化，只能重启宿主 —— 存储层已支持热更新。
+        try
+        {
+            var maxAge = current.RetentionDays <= 0
+                ? TimeSpan.MaxValue
+                : TimeSpan.FromDays(current.RetentionDays);
+            _store?.ApplyLimits(current.MaxEntries, maxAge);
+        }
+        catch (Exception ex)
+        {
+            ClipboardListener.Log("apply limits failed: " + ex.Message, LogLevel.Warn);
+        }
+
         ClipboardListener.Log(
             "settings applied -> hotkey=" + current.Hotkey
             + (applied ? " (re-registered live)" : " (will take effect on next start)")
@@ -479,7 +494,7 @@ public sealed class ClipboardHistoryPlugin : IPlugin, IInstantResultProvider, IA
             + ", maxImageMB=" + current.MaxImageMB
             + ", persistHistory=" + current.PersistHistory
             + ", hoverPreview=" + current.HoverPreview
-            + " (capacity and retention take effect after restart)",
+            + " (limits applied live)",
             LogLevel.Info);
     }
 

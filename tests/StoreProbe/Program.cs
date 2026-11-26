@@ -551,6 +551,159 @@ Check("ToggleFavorite count unchanged", toggleOrder.Count == 3);
 Check("ToggleFavorite keeps alpha last", afterToggle[2] == "alpha");
 Check("ToggleFavorite sets flag", toggleOrder.Snapshot().First(e => e.Id == alphaId).IsFavorite);
 
+// ---------------------------------------------------------------- 10. 删除撤销
+Console.WriteLine("[10] delete undo");
+
+var undo = new ClipboardStore(100, TimeSpan.FromDays(30));
+undo.Add("undo-alpha", "probe");
+undo.Add("undo-beta", "probe");
+undo.Add("undo-gamma", "probe");
+var undoBefore = undo.Snapshot().Select(e => e.Preview).ToList();
+var betaId = undo.Snapshot().First(e => e.Preview == "undo-beta").Id;
+
+Check("remove returns true", undo.Remove(betaId));
+Check("count drops after remove", undo.Count == 2);
+Check("undo restores the entry", undo.TryUndoDelete());
+Check("count back after undo", undo.Count == 3);
+Check("undo keeps original position", undo.Snapshot().Select(e => e.Preview).SequenceEqual(undoBefore));
+Check("undo keeps payload", undo.TryGetText(betaId) == "undo-beta");
+Check("undo only once", !undo.TryUndoDelete());
+
+// 墓碑不能被撤销事件误伤：重建 store 后同内容必须还能再写进来
+var undoStorePath = Path.Combine(root, "undo-history.json");
+var undoMarksPath = Path.Combine(root, "undo-marks.json");
+undo.Persist(undoStorePath, undoMarksPath);
+Check("undo survives persist round trip",
+    ClipboardStore.LoadOrCreate(100, TimeSpan.FromDays(30), undoStorePath, undoMarksPath, loadHistory: true)
+        .Snapshot().Any(e => e.Preview == "undo-beta"));
+
+// ---------------------------------------------------------------- 11. 双进程收敛
+// App 与 hook 各持一份 store、各写一份快照。这里用两个实例共用同一对文件来模拟：
+// 新增要能补进来，收藏要按 U 收敛，删除要能靠墓碑传过去且不吞掉之后的新复制。
+Console.WriteLine("[11] cross-process reconcile");
+
+var xRoot = Path.Combine(root, "xproc");
+Directory.CreateDirectory(xRoot);
+var xHistory = Path.Combine(xRoot, "history.json");
+var xMarks = Path.Combine(xRoot, "marks.json");
+
+var app = new ClipboardStore(500, TimeSpan.FromDays(30));
+app.Add("shared entry", "app");
+app.Persist(xHistory, xMarks);
+
+var hook = ClipboardStore.LoadOrCreate(500, TimeSpan.FromDays(30), xHistory, xMarks, loadHistory: true);
+Check("second process restores the snapshot", hook.Count == 1);
+
+app.Add("only in app", "app");
+app.Persist(xHistory, xMarks);
+var mergedNew = hook.MergeFromDisk(xHistory, xMarks);
+Check("merge picks up entries from the other process", mergedNew == 1 && hook.Count == 2);
+
+var sharedInHook = hook.Snapshot().First(e => e.Preview == "shared entry");
+hook.ToggleFavorite(sharedInHook.Id);
+hook.Persist(xHistory, xMarks);
+app.MergeFromDisk(xHistory, xMarks);
+Check("favorite reaches the other process",
+    app.Snapshot().First(e => e.Preview == "shared entry").IsFavorite);
+
+var sharedInApp = app.Snapshot().First(e => e.Preview == "shared entry");
+app.ToggleFavorite(sharedInApp.Id);
+app.Persist(xHistory, xMarks);
+hook.MergeFromDisk(xHistory, xMarks);
+Check("newer unfavorite wins over older favorite",
+    !hook.Snapshot().First(e => e.Preview == "shared entry").IsFavorite);
+
+var delTarget = app.Snapshot().First(e => e.Preview == "only in app");
+app.Remove(delTarget.Id);
+app.Persist(xHistory, xMarks);
+hook.MergeFromDisk(xHistory, xMarks);
+Check("delete propagates through the tombstone",
+    !hook.Snapshot().Any(e => e.Preview == "only in app"));
+
+Check("same content can be copied again after delete", hook.Add("only in app", "hook"));
+hook.Persist(xHistory, xMarks);
+app.MergeFromDisk(xHistory, xMarks);
+Check("old tombstone does not swallow the new copy",
+    app.Snapshot().Any(e => e.Preview == "only in app"));
+
+// ---------------------------------------------------------------- 12. 筛选语法
+Console.WriteLine("[12] search clauses");
+
+var q1 = ClipboardSearchQuery.Parse("type:image fav:yes after:2026-01-01 alpha");
+Check("type: parsed", q1.Kind == ClipboardEntryKind.Image);
+Check("fav: parsed", q1.Favorite == true);
+Check("after: parsed", q1.After is not null && q1.After.Value == new DateTime(2026, 1, 1));
+Check("keywords kept alongside clauses", q1.Keywords.Count == 1 && q1.Keywords[0] == "alpha");
+Check("HasClauses true", q1.HasClauses);
+
+Check("full-width colon accepted", ClipboardSearchQuery.Parse("type\uFF1Atext").Kind == ClipboardEntryKind.Text);
+Check("fav:no parsed", ClipboardSearchQuery.Parse("fav:no").Favorite == false);
+Check("before: covers the whole day",
+    ClipboardSearchQuery.Parse("before:2026-03-01").Before is { } b && b.TimeOfDay > TimeSpan.FromHours(23));
+Check("slash date accepted", ClipboardSearchQuery.Parse("after:2026/03/01").After is not null);
+Check("keyword alias txt", ClipboardSearchQuery.Parse("type:txt").Kind == ClipboardEntryKind.Text);
+Check("unknown prefix stays a keyword", ClipboardSearchQuery.Parse("foo:bar").Keywords.Count == 1);
+Check("plain text has no clauses", !ClipboardSearchQuery.Parse("alpha beta").HasClauses);
+
+var clauseStore = new ClipboardStore(100, TimeSpan.FromDays(30));
+clauseStore.Add("alpha text entry", "probe");
+clauseStore.Add("alpha other entry", "probe");
+var favClauseId = clauseStore.Snapshot().First().Id;
+clauseStore.ToggleFavorite(favClauseId);
+
+Check("type:text keeps text entries", clauseStore.Search("type:text alpha", 10).Count == 2);
+Check("type:image excludes text entries", clauseStore.Search("type:image alpha", 10).Count == 0);
+Check("fav:yes returns only favorites", clauseStore.Search("fav:yes", 10).Count == 1);
+Check("fav:no returns the rest", clauseStore.Search("fav:no", 10).Count == 1);
+Check("after: future date filters everything out", clauseStore.Search("after:2999-01-01", 10).Count == 0);
+Check("before: future date keeps everything", clauseStore.Search("before:2999-01-01", 10).Count == 2);
+Check("structured-only query is not 'latest N'", clauseStore.Search("type:file", 10).Count == 0);
+
+// ---------------------------------------------------------------- 13. 快照损坏恢复
+Console.WriteLine("[13] snapshot recovery");
+
+var cRoot = Path.Combine(root, "corrupt");
+Directory.CreateDirectory(cRoot);
+var cHistory = Path.Combine(cRoot, "history.json");
+var cMarks = Path.Combine(cRoot, "marks.json");
+
+var c1 = new ClipboardStore(100, TimeSpan.FromDays(30));
+c1.Add("recover one", "probe");
+c1.Persist(cHistory, cMarks);
+c1.Add("recover two", "probe");
+c1.Persist(cHistory, cMarks);
+Check("backup snapshot created on overwrite", File.Exists(cHistory + ".bak"));
+
+File.WriteAllText(cHistory, "{ this is not json");
+var recovered = ClipboardStore.LoadOrCreate(100, TimeSpan.FromDays(30), cHistory, cMarks, loadHistory: true);
+Check("corrupt main snapshot recovered from .bak", recovered.Count == 1);
+Check("recovered entry matches the backup", recovered.Snapshot().Any(e => e.Preview == "recover one"));
+Check("recovered payload intact",
+    recovered.Snapshot().Count == 1 && recovered.TryGetText(recovered.Snapshot()[0].Id) == "recover one");
+
+File.WriteAllText(cHistory, "still broken");
+File.WriteAllText(cHistory + ".bak", "broken too");
+var noSnapshot = ClipboardStore.LoadOrCreate(100, TimeSpan.FromDays(30), cHistory, cMarks, loadHistory: true);
+Check("both snapshots corrupt -> empty store, no crash", noSnapshot.Count == 0);
+
+// ---------------------------------------------------------------- 14. 上限热更新
+Console.WriteLine("[14] limit hot reload");
+
+var lim = new ClipboardStore(100, TimeSpan.FromDays(30));
+for (var i = 0; i < 6; i++)
+{
+    lim.Add("limit entry " + i, "probe");
+}
+
+lim.ToggleFavorite(lim.Snapshot().First(e => e.Preview == "limit entry 0").Id);
+lim.ApplyLimits(3, TimeSpan.FromDays(30));
+Check("capacity applied without restart", lim.Count == 3);
+Check("favorite exempt from live trim", lim.Snapshot().Any(e => e.Preview == "limit entry 0"));
+Check("live limit marks store dirty", lim.Dirty);
+
+lim.ApplyLimits(100, TimeSpan.Zero);
+Check("zero retention means unlimited, not 'expire all'", lim.Count == 3);
+
 // ---------------------------------------------------------------- 汇总
 Console.WriteLine();
 Console.WriteLine("RESULT: " + passes + " passed, " + failures + " failed");

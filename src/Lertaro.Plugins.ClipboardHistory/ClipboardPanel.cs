@@ -295,7 +295,7 @@ internal static class ClipboardPanel
 
         _watermark = new TextBlock
         {
-            Text = "输入即过滤，空格分隔多个关键词；↑↓ 选择，Enter 粘贴",
+            Text = "输入即过滤；空格多关键词 AND，type:/fav:/after: 可精筛",
             FontSize = 14,
             Margin = new Thickness(10, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
@@ -501,6 +501,12 @@ internal static class ClipboardPanel
 
                 case Key.Delete when ctrl:
                     DeleteSelected(store);
+                    e.Handled = true;
+                    break;
+
+                // 手滑删错不用重开面板：撤销最近一次删除（单层）
+                case Key.Z when ctrl:
+                    UndoDelete(store);
                     e.Handled = true;
                     break;
             }
@@ -2810,6 +2816,35 @@ internal static class ClipboardPanel
         ClipboardListener.Log("entry " + entry.Id + " removed from history", LogLevel.Debug);
         RebuildChips(store, GetAccentColor());
         Refresh(store);
+
+        if (_hint is not null)
+        {
+            _hint.Text = "已删除 · Ctrl+Z 撤销";
+        }
+    }
+
+    /// <summary>Ctrl+Z：撤销最近一次删除（只有一层，图片文件在撤销前不会被清掉）。</summary>
+    private static void UndoDelete(ClipboardStore store)
+    {
+        var restored = store.TryUndoDelete();
+        if (restored)
+        {
+            ClipboardListener.Log("last delete undone", LogLevel.Debug);
+            RebuildChips(store, GetAccentColor());
+            Refresh(store);
+
+            if (_hint is not null)
+            {
+                _hint.Text = "已撤销删除";
+            }
+
+            return;
+        }
+
+        if (_hint is not null)
+        {
+            _hint.Text = "没有可撤销的删除（只能撤销最近一次，且撤销后不保留）";
+        }
     }
 
     /// <summary>Enter：队列空间取出选中条目，历史/收藏空间粘贴选中条目。</summary>

@@ -30,6 +30,7 @@ internal sealed class ClipboardIndexEntry
         Kind = ClipboardEntryKind.Text;
         SourceProcess = sourceProcess;
         CreatedAt = createdAt;
+        UpdatedAt = createdAt;
         Length = text.Length;
         Hash = HashOf(text);
         Preview = BuildPreview(text);
@@ -51,6 +52,7 @@ internal sealed class ClipboardIndexEntry
         Kind = ClipboardEntryKind.Image;
         SourceProcess = sourceProcess;
         CreatedAt = createdAt;
+        UpdatedAt = createdAt;
         Length = payloadBytes;
         Hash = hash;
         ImagePath = imagePath;
@@ -78,6 +80,7 @@ internal sealed class ClipboardIndexEntry
         Kind = ClipboardEntryKind.File;
         SourceProcess = sourceProcess;
         CreatedAt = createdAt;
+        UpdatedAt = createdAt;
         Length = fileCount;
         Hash = hash;
 
@@ -109,6 +112,12 @@ internal sealed class ClipboardIndexEntry
     internal string? SourceProcess { get; }
 
     internal DateTime CreatedAt { get; }
+
+    /// <summary>
+    /// 最后一次状态变更时间（收藏切换 / 内容写入）。双进程各自持有一份 store，
+    /// 合并快照时用"谁的 U 更新就听谁的"来收敛收藏状态，避免来回覆盖。
+    /// </summary>
+    internal DateTime UpdatedAt { get; set; }
 
     /// <summary>
     /// 收藏（唯一的标记）：永不淘汰（不过期、不受容量/预算限制）、持久化永久保留。

@@ -504,8 +504,12 @@ internal static class ClipboardPanel
                     e.Handled = true;
                     break;
 
-                // 手滑删错不用重开面板：撤销最近一次删除（单层）
-                case Key.Z when ctrl:
+                // 手滑删错不用重开面板：撤销最近一次删除（单层）。
+                // 搜索框里已经打了字时 Ctrl+Z 归文本框（撤销输入），不能抢；
+                // 搜索框为空时焦点多半就在框里，此时 Ctrl+Z 用来撤销删除才符合直觉。
+                case Key.Z when ctrl && (_search is null
+                    || !_search.IsKeyboardFocusWithin
+                    || _search.Text.Length == 0):
                     UndoDelete(store);
                     e.Handled = true;
                     break;

@@ -837,13 +837,12 @@ internal static class ClipboardPanel
             matched = new List<ClipboardIndexEntry>(matched.Take(MaxRows));
         }
 
-        var favorites = new List<ClipboardIndexEntry>();
-        var normal = new List<ClipboardIndexEntry>();
+        var visibleEntries = new List<ClipboardIndexEntry>();
         var signature = new StringBuilder(512);
         var visible = 0;
         var favoritesView = _space == PanelSpace.Favorites;
 
-        // 一次遍历同时完成：类型过滤、分组、渲染签名。
+        // 一次遍历同时完成：类型过滤、渲染签名、收集可见条目。
         // 签名与上次一致就不动视觉树（输错又删掉等场景），整棵子树重建就此免掉。
         foreach (var entry in matched)
         {
@@ -872,15 +871,7 @@ internal static class ClipboardPanel
             // 签名带上收藏位：只改标记时列表顺序可能没变，
             // 不带标记位就会因为"签名没变"跳过重建，行首的 ★ 要等下一次刷新才出现
             signature.Append(entry.Id).Append(entry.IsFavorite ? 'F' : '-').Append(',');
-
-            if (entry.IsFavorite)
-            {
-                favorites.Add(entry);
-            }
-            else
-            {
-                normal.Add(entry);
-            }
+            visibleEntries.Add(entry);
         }
 
         signature.Append('|').Append((int)_space).Append('|').Append(visible).Append('|').Append(store.FavoriteCount);
@@ -910,10 +901,10 @@ internal static class ClipboardPanel
 
             if (favoritesView)
             {
-                if (favorites.Count > 0)
+                if (visibleEntries.Count > 0)
                 {
-                    _list.Items.Add(MakeGroupHeader("收藏", favorites.Count, store, clickable: false));
-                    foreach (var entry in favorites)
+                    _list.Items.Add(MakeGroupHeader("收藏", visibleEntries.Count, store, clickable: false));
+                    foreach (var entry in visibleEntries)
                     {
                         AddRow(entry, store);
                     }
@@ -927,25 +918,19 @@ internal static class ClipboardPanel
             }
             else
             {
-                // 收藏单独成组放最上面，同时也留在下面的时间轴里 —— 收藏不等于"从历史移走"
-                if (favorites.Count > 0)
-                {
-                    _list.Items.Add(MakeGroupHeader("收藏", favorites.Count, store, clickable: false));
-                    foreach (var entry in favorites)
-                    {
-                        AddRow(entry, store);
-                    }
-                }
-
+                // 收藏不再单独成组置顶：它只是行首的一个 ★，条目仍留在时间轴原位。
+                // 需要"只看收藏"时切到收藏空间（←→），这才是收藏该有的入口 ——
+                // 早先"收藏组置顶 + 时间轴再出现一次"会让同一条记录在历史里出现两行，
+                // 而且一收藏就跳走，历史顺序被收藏动作改写了。
                 var groupCounts = new Dictionary<string, int>();
-                foreach (var entry in normal)
+                foreach (var entry in visibleEntries)
                 {
                     var label = GroupLabel(entry.CreatedAt);
                     groupCounts[label] = groupCounts.TryGetValue(label, out var n) ? n + 1 : 1;
                 }
 
                 string? currentGroup = null;
-                foreach (var entry in normal)
+                foreach (var entry in visibleEntries)
                 {
                     var group = GroupLabel(entry.CreatedAt);
                     if (group != currentGroup)
@@ -957,7 +942,7 @@ internal static class ClipboardPanel
                     AddRow(entry, store);
                 }
 
-                if (normal.Count == 0 && favorites.Count == 0)
+                if (visibleEntries.Count == 0)
                 {
                     _list.Items.Add(MakeEmptyHint(
                         filter.Length > 0 ? "没有匹配的记录" : "历史还是空的",

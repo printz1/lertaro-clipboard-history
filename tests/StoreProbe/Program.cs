@@ -536,6 +536,21 @@ Check("AddFavorite keeps index order", beforeOrder.SequenceEqual(afterOrder));
 Check("AddFavorite still marks favorite", order.Snapshot().First(e => e.Id == promotedId).IsFavorite);
 Check("AddFavorite promoted content intact", order.TryGetText(promotedId) == "first-added");
 
+// 面板层面"收藏不置顶"的存储侧不变量：ToggleFavorite 只是翻标记，绝不改动索引顺序。
+// 早先历史视图会为收藏单独建一个置顶分组，同一条记录因此在历史里出现两行。
+var toggleOrder = new ClipboardStore(100, TimeSpan.FromDays(30));
+toggleOrder.Add("alpha", "probe");
+toggleOrder.Add("beta", "probe");
+toggleOrder.Add("gamma", "probe");
+var beforeToggle = toggleOrder.Snapshot().Select(e => e.Preview).ToList();
+var alphaId = toggleOrder.Snapshot().First(e => e.Preview == "alpha").Id;
+toggleOrder.ToggleFavorite(alphaId);
+var afterToggle = toggleOrder.Snapshot().Select(e => e.Preview).ToList();
+Check("ToggleFavorite keeps index order", beforeToggle.SequenceEqual(afterToggle));
+Check("ToggleFavorite count unchanged", toggleOrder.Count == 3);
+Check("ToggleFavorite keeps alpha last", afterToggle[2] == "alpha");
+Check("ToggleFavorite sets flag", toggleOrder.Snapshot().First(e => e.Id == alphaId).IsFavorite);
+
 // ---------------------------------------------------------------- 汇总
 Console.WriteLine();
 Console.WriteLine("RESULT: " + passes + " passed, " + failures + " failed");
